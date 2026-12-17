@@ -653,6 +653,8 @@ public sealed class DiverHarpoonEventPacket : INetPacket
     public PacketType Type => PacketType.DiverHarpoonEvent;
     public ushort PeerId { get; set; }
     public byte HarpoonState { get; set; } // HarpoonActionState
+    public float OriginX { get; set; }
+    public float OriginY { get; set; }
     public float TipX { get; set; }
     public float TipY { get; set; }
     public uint HookedFishId { get; set; }
@@ -662,6 +664,7 @@ public sealed class DiverHarpoonEventPacket : INetPacket
     {
         w.WriteUInt16(PeerId);
         w.WriteByte(HarpoonState);
+        w.WriteSingle(OriginX); w.WriteSingle(OriginY);
         w.WriteSingle(TipX); w.WriteSingle(TipY);
         w.WriteUInt32(HookedFishId);
         w.WriteInt32(HarpoonHeadTid);
@@ -671,6 +674,7 @@ public sealed class DiverHarpoonEventPacket : INetPacket
     {
         PeerId = r.ReadUInt16(),
         HarpoonState = r.ReadByte(),
+        OriginX = r.ReadSingle(), OriginY = r.ReadSingle(),
         TipX = r.ReadSingle(), TipY = r.ReadSingle(),
         HookedFishId = r.ReadUInt32(),
         HarpoonHeadTid = r.ReadInt32()
@@ -746,7 +750,7 @@ public sealed class DiverVisualPacket : INetPacket
     {
         w.WriteUInt16(PeerId);
         w.WriteString(SceneName, 96);
-        var count = Math.Min(Layers.Length, 16);
+        var count = Math.Min(Layers.Length, 24);
         w.WriteByte((byte)count);
         for (int i = 0; i < count; i++)
         {
@@ -768,7 +772,7 @@ public sealed class DiverVisualPacket : INetPacket
             PeerId = r.ReadUInt16(),
             SceneName = r.ReadString(96)
         };
-        var count = Math.Min((int)r.ReadByte(), 16);
+        var count = Math.Min((int)r.ReadByte(), 24);
         p.Layers = new DiverSpriteLayer[count];
         for (int i = 0; i < count; i++)
         {

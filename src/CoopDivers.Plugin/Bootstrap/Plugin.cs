@@ -52,6 +52,7 @@ public sealed class Plugin : BaseUnityPlugin
             typeof(MiningSuccessSyncPatch));
         _patchRegistry.ApplyModule("Fish",
             typeof(FishAllocatorSeedPatch),
+            typeof(FishAllocatorSpawnRegisterPatch),
             typeof(FishDamageSyncPatch),
             typeof(FishSetDeadForceSyncPatch),
             typeof(FishCapturedSyncPatch),
@@ -92,7 +93,7 @@ public sealed class Plugin : BaseUnityPlugin
             typeof(DialogueSkipSyncPatch),
             typeof(ScenarioDoneSequenceSyncPatch),
             typeof(MissionAcceptSyncPatch),
-            typeof(ClientTutorialGuardPatch),
+            typeof(TutorialProceedSyncPatch),
             typeof(ChoiceDialogueFirstSyncPatch),
             typeof(ChoiceDialogueSecondSyncPatch));
         _patchRegistry.ApplyModule("Progression",

@@ -61,7 +61,15 @@ public sealed class DiverSyncController
         public Image NameplateBadgeDot = null!;
         public BoxCollider2D Hitbox = null!;
         public LineRenderer HarpoonLine = null!;
+        public SpriteRenderer HarpoonTipRenderer = null!;
+        public bool HarpoonActive;
+        public Vector3 HarpoonOrigin;
+        public Vector3 HarpoonTargetTip;
+        public Vector3 HarpoonCurrentTip;
         public LineRenderer BulletTracer = null!;
+        public Vector3 TracerOrigin;
+        public Vector3 TracerDir;
+        public float TracerElapsed;
         public float TracerTimeRemaining;
         public Vector3 TargetPos;
         public Vector3 Velocity;
@@ -79,6 +87,9 @@ public sealed class DiverSyncController
     private double _lastTransformSend;
     private double _lastVisualSend;
     private double _lastVitalsSend;
+    private double _lastHarpoonSend;
+    private bool _wasLocalHarpoonActive;
+    private Sprite? _cachedHarpoonTipSprite;
     private double _lastSpriteCatalogRefresh = -10.0;
     private string _lastOxygenScene = string.Empty;
     private bool _hasSeenPositiveOxygenInScene;
@@ -188,6 +199,9 @@ public sealed class DiverSyncController
                 SendLocalVitals();
             }
 
+            // Stream active Harpoon tip/origin/hooked-fish continuously at 20 Hz while flying/hooking/recalling!
+            TickLocalHarpoonStream(now);
+
             if (_localDowned)
                 TickLocalDownedState(dt);
             else
@@ -197,17 +211,67 @@ public sealed class DiverSyncController
         UpdateRemoteAvatars(activeScene, localSprite, dt);
     }
 
+    private void TickLocalHarpoonStream(double now)
+    {
+        if (_session == null || !_session.IsConnected) return;
+        try
+        {
+            var pc = Singleton<InGameManager>.hasInstance ? Singleton<InGameManager>.Instance.playerCharacter : null;
+            var harpoon = pc?.CurrentInstanceItemInventory?.harpoonHandler;
+            if (harpoon == null)
+            {
+                if (_wasLocalHarpoonActive)
+                {
+                    _wasLocalHarpoonActive = false;
+                    SendFromLocal(new DiverHarpoonEventPacket { PeerId = _session.LocalPeerId.Value, HarpoonState = 0 }, DeliveryChannel.ReliableOrdered);
+                }
+                return;
+            }
+
+            // Cache the real in-game harpoon spearhead sprite for remote avatars!
+            if (_cachedHarpoonTipSprite == null && harpoon.harpoonProjectile != null)
+            {
+                var pr = harpoon.harpoonProjectile.GetComponentInChildren<SpriteRenderer>(true);
+                if (pr != null && pr.sprite != null) _cachedHarpoonTipSprite = pr.sprite;
+            }
+
+            bool active = harpoon.GetActionState != HarpoonWeaponHandler.HarpoonActionState.Attached;
+            if (active)
+            {
+                _wasLocalHarpoonActive = true;
+                if (now - _lastHarpoonSend >= 0.045) // ~22 Hz smooth rope/spearhead flight
+                {
+                    _lastHarpoonSend = now;
+                    NotifyLocalHarpoonState(harpoon, forceHide: false);
+                }
+            }
+            else if (_wasLocalHarpoonActive)
+            {
+                _wasLocalHarpoonActive = false;
+                NotifyLocalHarpoonState(harpoon, forceHide: true);
+            }
+        }
+        catch { }
+    }
+
     private DiverSpriteLayer[] CaptureSpriteLayers(Transform root)
     {
         var renderers = root.GetComponentsInChildren<SpriteRenderer>(includeInactive: false);
         if (renderers == null || renderers.Length == 0) return Array.Empty<DiverSpriteLayer>();
 
-        var layers = new List<DiverSpriteLayer>(Math.Min(renderers.Length, 16));
+        var layers = new List<DiverSpriteLayer>(Math.Min(renderers.Length, 24));
         var rootPos = root.position;
         foreach (var sr in renderers)
         {
-            if (layers.Count >= 16) break;
+            if (layers.Count >= 24) break;
             if (sr == null || !sr.enabled || sr.sprite == null || sr.color.a <= 0.02f) continue;
+
+            // Skip private local aiming reticle/guide helpers so they don't clutter teammates' view
+            var goName = sr.gameObject.name;
+            if (goName.IndexOf("Guide", StringComparison.OrdinalIgnoreCase) >= 0
+                || goName.IndexOf("AimLine", StringComparison.OrdinalIgnoreCase) >= 0
+                || goName.IndexOf("Crosshair", StringComparison.OrdinalIgnoreCase) >= 0)
+                continue;
 
             uint hash = DeterministicId.Hash32(sr.sprite.name);
             _spriteCache[hash] = sr.sprite;
@@ -444,6 +508,8 @@ public sealed class DiverSyncController
                 {
                     hp.PeerId = from.Value;
                     _session.BroadcastExcept(from, hp, DeliveryChannel.Unreliable);
+                    if (hp.HookedFishId != 0)
+                        FishSyncController.Instance?.NotifyHostRemoteHarpoonHook(from, hp.HookedFishId, hp.TipX, hp.TipY, hp.HarpoonState);
                 }
                 ApplyRemoteHarpoonVisual(new PeerId(hp.PeerId), hp);
                 break;
@@ -469,13 +535,19 @@ public sealed class DiverSyncController
     private void ShowRemoteBulletTracer(PeerId peer, DiverWeaponActionPacket wa)
     {
         if (wa.ActionKind != 0 || !_avatars.TryGetValue(peer, out var av) || av.BulletTracer == null) return;
-        var origin = new Vector3(wa.OriginX, wa.OriginY, av.Root != null ? av.Root.transform.position.z : 0f);
-        var dir = new Vector3(wa.DirX, wa.DirY, 0f).normalized;
+        float z = av.Root != null ? av.Root.transform.position.z : 0f;
+        var origin = new Vector3(wa.OriginX, wa.OriginY, z);
+        var dir = new Vector3(wa.DirX, wa.DirY, 0f);
         if (dir.sqrMagnitude < 0.01f) dir = av.FlipX ? Vector3.left : Vector3.right;
+        else dir.Normalize();
+
+        av.TracerOrigin = origin;
+        av.TracerDir = dir;
+        av.TracerElapsed = 0f;
+        av.TracerTimeRemaining = 0.20f;
         av.BulletTracer.enabled = true;
         av.BulletTracer.SetPosition(0, origin);
-        av.BulletTracer.SetPosition(1, origin + dir * 10f);
-        av.TracerTimeRemaining = 0.09f;
+        av.BulletTracer.SetPosition(1, origin + dir * 1.4f);
     }
 
     private void HandleRevivePacket(PeerId from, DiverReviveEventPacket rv)
@@ -626,11 +698,27 @@ public sealed class DiverSyncController
     {
         if (!_avatars.TryGetValue(peer, out var av) || av.HarpoonLine == null) return;
         bool show = hp.HarpoonState != 0;
-        av.HarpoonLine.enabled = show;
+        av.HarpoonActive = show;
         if (show && av.Root != null)
         {
-            av.HarpoonLine.SetPosition(0, av.Root.transform.position);
-            av.HarpoonLine.SetPosition(1, new Vector3(hp.TipX, hp.TipY, av.Root.transform.position.z));
+            float z = av.Root.transform.position.z;
+            bool hasOrigin = Mathf.Abs(hp.OriginX) > 0.001f || Mathf.Abs(hp.OriginY) > 0.001f;
+            av.HarpoonOrigin = hasOrigin ? new Vector3(hp.OriginX, hp.OriginY, z) : av.Root.transform.position;
+            av.HarpoonTargetTip = new Vector3(hp.TipX, hp.TipY, z);
+            if (!av.HarpoonLine.enabled)
+                av.HarpoonCurrentTip = av.HarpoonOrigin;
+            av.HarpoonLine.enabled = true;
+            if (av.HarpoonTipRenderer != null)
+            {
+                if (av.HarpoonTipRenderer.sprite == null && _cachedHarpoonTipSprite != null)
+                    av.HarpoonTipRenderer.sprite = _cachedHarpoonTipSprite;
+                av.HarpoonTipRenderer.enabled = true;
+            }
+        }
+        else
+        {
+            av.HarpoonLine.enabled = false;
+            if (av.HarpoonTipRenderer != null) av.HarpoonTipRenderer.enabled = false;
         }
     }
 
@@ -680,10 +768,32 @@ public sealed class DiverSyncController
                     av.FallbackRenderer.sprite = localSprite.sprite;
             }
 
-            if (av.TracerTimeRemaining > 0f)
+            if (av.HarpoonActive && av.HarpoonLine != null)
             {
+                av.HarpoonCurrentTip = Vector3.Lerp(av.HarpoonCurrentTip, av.HarpoonTargetTip, Mathf.Clamp01(dt * 28f));
+                av.HarpoonLine.SetPosition(0, av.HarpoonOrigin);
+                av.HarpoonLine.SetPosition(1, av.HarpoonCurrentTip);
+                if (av.HarpoonTipRenderer != null)
+                {
+                    av.HarpoonTipRenderer.transform.position = av.HarpoonCurrentTip;
+                    var delta = av.HarpoonCurrentTip - av.HarpoonOrigin;
+                    if (delta.sqrMagnitude > 0.001f)
+                    {
+                        float angle = Mathf.Atan2(delta.y, delta.x) * Mathf.Rad2Deg;
+                        av.HarpoonTipRenderer.transform.rotation = Quaternion.Euler(0f, 0f, angle);
+                    }
+                }
+            }
+
+            if (av.TracerTimeRemaining > 0f && av.BulletTracer != null)
+            {
+                av.TracerElapsed += dt;
                 av.TracerTimeRemaining -= dt;
-                if (av.TracerTimeRemaining <= 0f && av.BulletTracer != null)
+                float headDist = av.TracerElapsed * 30f;
+                float tailDist = Mathf.Max(0f, headDist - 1.6f);
+                av.BulletTracer.SetPosition(0, av.TracerOrigin + av.TracerDir * tailDist);
+                av.BulletTracer.SetPosition(1, av.TracerOrigin + av.TracerDir * headDist);
+                if (av.TracerTimeRemaining <= 0f)
                     av.BulletTracer.enabled = false;
             }
 
@@ -868,22 +978,33 @@ public sealed class DiverSyncController
         var line = go.AddComponent<LineRenderer>();
         line.material = lineMat;
         line.positionCount = 2;
-        line.startWidth = 0.055f;
-        line.endWidth = 0.03f;
-        line.startColor = new Color(0.82f, 0.94f, 1f, 0.95f);
-        line.endColor = new Color(0.55f, 0.85f, 1f, 0.85f);
+        line.startWidth = 0.032f;
+        line.endWidth = 0.022f;
+        line.startColor = new Color(0.18f, 0.36f, 0.50f, 0.96f);
+        line.endColor = new Color(0.45f, 0.78f, 0.90f, 0.96f);
+        if (template != null) line.sortingLayerID = template.sortingLayerID;
         line.sortingOrder = 300;
         line.enabled = false;
+
+        // Real harpoon spearhead sprite at the flying/hooking tip
+        var tipObj = new GameObject("HarpoonTip");
+        tipObj.transform.SetParent(go.transform, false);
+        var tipSr = tipObj.AddComponent<SpriteRenderer>();
+        tipSr.sprite = _cachedHarpoonTipSprite ?? MakePixelSpearheadSprite();
+        if (template != null) tipSr.sortingLayerID = template.sortingLayerID;
+        tipSr.sortingOrder = 304;
+        tipSr.enabled = false;
 
         var tracerObj = new GameObject("BulletTracer");
         tracerObj.transform.SetParent(go.transform, false);
         var tracer = tracerObj.AddComponent<LineRenderer>();
         tracer.material = lineMat;
         tracer.positionCount = 2;
-        tracer.startWidth = 0.07f;
-        tracer.endWidth = 0.025f;
-        tracer.startColor = new Color(1f, 0.92f, 0.35f, 0.95f);
-        tracer.endColor = new Color(1f, 0.65f, 0.1f, 0.25f);
+        tracer.startWidth = 0.045f;
+        tracer.endWidth = 0.02f;
+        tracer.startColor = new Color(1f, 0.86f, 0.28f, 0.95f);
+        tracer.endColor = new Color(0.95f, 0.55f, 0.12f, 0.35f);
+        if (template != null) tracer.sortingLayerID = template.sortingLayerID;
         tracer.sortingOrder = 305;
         tracer.enabled = false;
 
@@ -953,6 +1074,7 @@ public sealed class DiverSyncController
         av.FallbackRenderer = sr;
         av.Hitbox = col;
         av.HarpoonLine = line;
+        av.HarpoonTipRenderer = tipSr;
         av.BulletTracer = tracer;
         av.NameplateCanvas = npCanvas;
         av.NameplatePanel = pillRt;
@@ -1041,14 +1163,56 @@ public sealed class DiverSyncController
     {
         if (_session == null || !_session.IsConnected || handler == null) return;
         byte state = forceHide ? (byte)0 : (byte)handler.GetActionState;
-        Vector3 tip = handler.harpoonProjectile != null ? handler.harpoonProjectile.transform.position : handler.transform.position;
+        Vector3 origin = handler.ProjectileAttachTransform != null ? handler.ProjectileAttachTransform.position : handler.transform.position;
+        Vector3 tip = handler.harpoonProjectile != null ? handler.harpoonProjectile.transform.position : origin;
+        uint hookedFishId = 0;
+        try
+        {
+            if (state != 0 && handler.harpoonProjectile?.GetHookedObject is DR.AI.FishAISystem hookedFish && FishSyncController.Instance != null)
+                hookedFishId = FishSyncController.Instance.GetOrRegisterFishId(hookedFish);
+        }
+        catch { }
+
         SendFromLocal(new DiverHarpoonEventPacket
         {
             PeerId = _session.LocalPeerId.Value,
             HarpoonState = state,
+            OriginX = origin.x, OriginY = origin.y,
             TipX = tip.x, TipY = tip.y,
+            HookedFishId = hookedFishId,
             HarpoonHeadTid = handler.m_HeadSpec != null ? handler.m_HeadSpec.TID : 0
         }, state == 0 ? DeliveryChannel.ReliableOrdered : DeliveryChannel.Unreliable);
+    }
+
+    private static Sprite MakePixelSpearheadSprite()
+    {
+        var tex = new Texture2D(16, 8, TextureFormat.RGBA32, false) { filterMode = FilterMode.Point };
+        var clear = Color.clear;
+        var steel = new Color(0.74f, 0.88f, 0.96f, 1f);
+        var edge = new Color(0.16f, 0.28f, 0.38f, 1f);
+        for (int y = 0; y < 8; y++)
+            for (int x = 0; x < 16; x++)
+                tex.SetPixel(x, y, clear);
+        // Compact pixel harpoon tip pointing +X
+        for (int x = 0; x < 15; x++)
+        {
+            tex.SetPixel(x, 3, steel);
+            tex.SetPixel(x, 4, steel);
+        }
+        for (int x = 8; x < 13; x++)
+        {
+            tex.SetPixel(x, 2, edge);
+            tex.SetPixel(x, 5, edge);
+        }
+        tex.SetPixel(10, 1, edge);
+        tex.SetPixel(10, 6, edge);
+        tex.SetPixel(15, 3, edge);
+        tex.SetPixel(15, 4, edge);
+        tex.Apply();
+        tex.hideFlags = HideFlags.HideAndDontSave;
+        var sp = Sprite.Create(tex, new Rect(0, 0, 16, 8), new Vector2(0.85f, 0.5f), 28f);
+        sp.hideFlags = HideFlags.HideAndDontSave;
+        return sp;
     }
 
     public Transform? FindNearestAliveDiverTransform(Vector3 fromPos)
@@ -1098,7 +1262,23 @@ internal static class GunWeaponFireSyncPatch
         var ctrl = DiverSyncController.Instance;
         if (ctrl == null || __instance == null) return;
         int tid = __instance.GunSpec != null ? __instance.GunSpec.TID : 0;
-        ctrl.NotifyLocalWeaponAction(0, tid, __instance.transform.position, __instance.transform.right, 0);
+        Vector3 origin = __instance.transform.position;
+        Vector3 dir = __instance.transform.right;
+        try
+        {
+            if (__instance.aim != null)
+            {
+                if (__instance.aim.attackArmTransform != null)
+                    origin = __instance.aim.attackArmTransform.position;
+                var enumerator = __instance.aim.allAimTransform;
+                if (enumerator.MoveNext() && enumerator.Current != null)
+                    dir = enumerator.Current.right;
+                else
+                    dir = __instance.aim.lastAimRotation * Vector3.right;
+            }
+        }
+        catch { }
+        ctrl.NotifyLocalWeaponAction(0, tid, origin, dir, 0);
     }
 }
 

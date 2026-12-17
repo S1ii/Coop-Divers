@@ -52,8 +52,9 @@ public sealed class StorySyncController
             _session.BroadcastAll(new DialogueSyncPacket { Action = 1 }, DeliveryChannel.ReliableOrdered);
             return true;
         }
-        _session.SendTo(PeerId.Host, new DialogueChoicePacket { IsAdvanceVote = true }, DeliveryChannel.ReliableOrdered);
-        return false;
+        // Allow Client to locally advance their own dialogue cleanly as well (never freeze Space/Click!),
+        // while Host advancing still advances everyone in lockstep.
+        return true;
     }
 
     public bool AllowOrSyncDialogueSkip()
@@ -78,12 +79,17 @@ public sealed class StorySyncController
         }, DeliveryChannel.ReliableOrdered);
     }
 
-    public bool AllowClientTutorialActivation()
+    public void NotifyTutorialProceeded(TutorialStep step)
     {
-        // Isolate blocking tutorial popups on Clients so Clients never softlock during shared scenes
-        if (_session != null && _session.IsConnected && _session.Role == SessionRole.Client)
-            return false;
-        return true;
+        // Let BOTH Host and Client see EVERY tutorial popup, arrow, and waypoint natively,
+        // and sync step completion whenever either player completes a tutorial milestone!
+        if (_applyingRemote || _session == null || !_session.IsConnected)
+            return;
+        var pkt = new StoryEventPacket { Kind = 2, BundleId = step.ToString() };
+        if (_session.Role == SessionRole.Host)
+            _session.BroadcastAll(pkt, DeliveryChannel.ReliableOrdered);
+        else
+            _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
     }
 
     public bool AllowOrSyncDialogueChoice(int choiceIndex)
@@ -155,12 +161,25 @@ public sealed class StorySyncController
                 }
                 break;
 
-            case StoryEventPacket ev when _session.Role == SessionRole.Client:
-                if (ev.Kind == 1 && Singleton<ScenarioManager>.hasInstance)
+            case StoryEventPacket ev:
+                if (ev.Kind == 1 && _session.Role == SessionRole.Client && Singleton<ScenarioManager>.hasInstance)
                 {
                     _applyingRemote = true;
                     try { Singleton<ScenarioManager>.Instance.SetDoneSequenceEvent(); }
                     finally { _applyingRemote = false; }
+                }
+                else if (ev.Kind == 2 && SingletonNoMono<TutorialManager>.hasInstance
+                         && System.Enum.TryParse<TutorialStep>(ev.BundleId, out var tStep))
+                {
+                    if (_session.Role == SessionRole.Host)
+                        _session.BroadcastExcept(from, ev, DeliveryChannel.ReliableOrdered);
+                    var tm = SingletonNoMono<TutorialManager>.Instance;
+                    if (tm.CurrentStep == tStep)
+                    {
+                        _applyingRemote = true;
+                        try { tm.ProceedTutorial(tStep); }
+                        finally { _applyingRemote = false; }
+                    }
                 }
                 break;
 
@@ -220,11 +239,11 @@ internal static class MissionAcceptSyncPatch
         StorySyncController.Instance?.NotifyMissionAccepted(missionID);
 }
 
-[HarmonyPatch(typeof(TutorialManager), nameof(TutorialManager.ActivateTutorial))]
-internal static class ClientTutorialGuardPatch
+[HarmonyPatch(typeof(TutorialManager), nameof(TutorialManager.ProceedTutorial))]
+internal static class TutorialProceedSyncPatch
 {
-    private static bool Prefix() =>
-        StorySyncController.Instance?.AllowClientTutorialActivation() ?? true;
+    private static void Postfix(TutorialStep step) =>
+        StorySyncController.Instance?.NotifyTutorialProceeded(step);
 }
 
 [HarmonyPatch(typeof(ChoiceDialoguePanel), nameof(ChoiceDialoguePanel.ExcuteFirstDialogue))]

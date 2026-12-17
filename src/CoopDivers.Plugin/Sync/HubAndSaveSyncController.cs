@@ -189,6 +189,17 @@ public sealed class HubAndSaveSyncController
         }
     }
 
+    public void SendHostSaveBundleToAllClients()
+    {
+        if (_session == null || !_session.IsConnected || _session.Role != SessionRole.Host)
+            return;
+        _hostCheckpointDirty = false;
+        _lastHostCheckpointSentAt = UnityEngine.Time.unscaledTimeAsDouble;
+        foreach (var peer in _session.Peers.Keys)
+            if (peer != PeerId.Host)
+                SendHostSaveBundleToPeer(peer);
+    }
+
     public void SendHostSaveBundleToPeer(PeerId peer)
     {
         if (_session == null || _session.Role != SessionRole.Host) return;
@@ -236,8 +247,11 @@ public sealed class HubAndSaveSyncController
             if (!string.IsNullOrWhiteSpace(gameJson) && gameJson != "{}" && saveSys.GameDataManager != null)
             {
                 // Preserve Client's personal iDiver upgrades, crafted weapons, charms, costumes, inventory & wallet!
+                // CRITICAL: Only preserve after the Client has actually loaded a real initialized campaign save
+                // (never preserve uninitialized Title defaults like m_Gold == -100 or null costumes!).
                 Dictionary<string, object?>? preservedPersonal = null;
-                if (_clientHasLoadedCampaignOnce && saveSys.GameDataManager.GameSave != null)
+                if (_clientHasLoadedCampaignOnce && saveSys.GameDataManager.GameSave != null
+                    && saveSys.GameDataManager.GameSave.GameInfo?.IntroChecked == true)
                 {
                     preservedPersonal = CapturePersonalFields(saveSys.GameDataManager.GameSave);
                 }
@@ -249,8 +263,11 @@ public sealed class HubAndSaveSyncController
                         try
                         {
                             var profJson = File.ReadAllText(profilePath);
-                            if (saveSys.GameDataManager.TryLoadFromJson(profJson, out var profData) && profData != null)
+                            if (saveSys.GameDataManager.TryLoadFromJson(profJson, out var profData) && profData != null
+                                && profData.GameInfo?.IntroChecked == true)
+                            {
                                 preservedPersonal = CapturePersonalFields(profData);
+                            }
                         }
                         catch { }
                     }
@@ -266,7 +283,8 @@ public sealed class HubAndSaveSyncController
                     }
                     saveSys.GameDataManager.SetLoadedData(gData);
                     saveSys.GameDataManager.SetLastSavedTurn();
-                    _clientHasLoadedCampaignOnce = true;
+                    if (gData.GameInfo?.IntroChecked == true)
+                        _clientHasLoadedCampaignOnce = true;
                     loadedGame = true;
                 }
             }
@@ -279,6 +297,16 @@ public sealed class HubAndSaveSyncController
             {
                 if (saveSys.PlayerDataManager.TryLoadFromJson(playerJson, out var plData) && plData != null)
                     saveSys.PlayerDataManager.SetLoadedData(plData);
+            }
+
+            if (loadedGame)
+            {
+                // Re-initialize game runtime managers from the loaded save so CostumeManager,
+                // Dialogue/Scenario, TutorialManager, DayManager, and MissionCanvas never stay uninitialized!
+                try { AccessTools.Method(AccessTools.TypeByName("SOSingletonFacade"), "Init")?.Invoke(null, null); } catch { }
+                try { if (SingletonNoMono<DayManager>.hasInstance) SingletonNoMono<DayManager>.Instance.ReloadSaveData(); } catch { }
+                try { if (SingletonNoMono<TutorialManager>.hasInstance) SingletonNoMono<TutorialManager>.Instance.RefreshTutorialHandler(); } catch { }
+                try { if (Singleton<MissionManager>.hasInstance) Singleton<MissionManager>.Instance.RefreshMissionsByZone(ZoneType.Bluehole, isSkipRefresh: false); } catch { }
             }
             return loadedGame || gameJson == "{}";
         }

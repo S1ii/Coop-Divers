@@ -191,6 +191,14 @@ public sealed class SceneSyncController
         if (_session.Settings.AllowSplitHubs && IsPeacefulHubScene(sceneName))
             return;
 
+        // Push Host's live SaveData BEFORE ordering the scene transition so Clients ALWAYS receive
+        // initialized NewGame/Continue GameSave (gold, missions, tutorialStep, costumes) before Awake/Start!
+        if (sceneName == "DR_Lobby_Entry"
+            || ActiveSceneName.IndexOf("Title", StringComparison.OrdinalIgnoreCase) >= 0)
+        {
+            HubAndSaveSyncController.Instance?.SendHostSaveBundleToAllClients();
+        }
+
         uint epoch = _session.AdvanceSceneEpoch();
         int seed = (int)(_session.SessionId ^ (epoch * 16777619u));
         TryBroadcastCurrentBlueHoleRoadmap();
@@ -281,6 +289,17 @@ public sealed class SceneSyncController
             _applyingRemoteTransition = true;
             UnityEngine.Random.InitState(tr.RandomSeed);
 
+            // Ensure SOSingletonFacade (autoTalker, dialogueDictionary, etc.) & managers are initialized
+            // whenever Client leaves Title or enters LobbyEntry, preventing CostumeManager NRE & missing dialogues!
+            bool comingFromTitle = ActiveSceneName.IndexOf("Title", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (comingFromTitle || tr.SceneName == "DR_Lobby_Entry")
+            {
+                try { AccessTools.Method(AccessTools.TypeByName("SOSingletonFacade"), "Init")?.Invoke(null, null); } catch { }
+                try { if (SingletonNoMono<DayManager>.hasInstance) SingletonNoMono<DayManager>.Instance.ReloadSaveData(); } catch { }
+                try { if (SingletonNoMono<TutorialManager>.hasInstance) SingletonNoMono<TutorialManager>.Instance.RefreshTutorialHandler(); } catch { }
+                try { if (Singleton<MissionManager>.hasInstance) Singleton<MissionManager>.Instance.RefreshMissionsByZone(ZoneType.Bluehole, isSkipRefresh: false); } catch { }
+            }
+
             bool isBlueHoleLevel = !tr.SceneName.StartsWith("DR_", StringComparison.OrdinalIgnoreCase);
             if (isBlueHoleLevel)
             {
@@ -299,6 +318,11 @@ public sealed class SceneSyncController
                 }
                 loader.GoToLevelScene(tr.SceneName, (SceneTransitionType)tr.TransitionType);
             }
+            else if (tr.SceneName == "DR_Lobby_Entry")
+            {
+                LobbyEntry.EnterLobbyTransition = (SceneTransitionType)tr.TransitionType;
+                loader.GoToLobbyEntry((SceneTransitionType)tr.TransitionType, initLoading: true);
+            }
             else if (tr.SceneName == SceneLoader.k_SceneName_SushiBar && Singleton<InGameManager>.hasInstance)
             {
                 SingletonNoMono<SceneContext>.Instance.PreviousSceneType = SceneType.none;
@@ -307,7 +331,7 @@ public sealed class SceneSyncController
             }
             else
             {
-                loader.ChangeSceneAsync(tr.SceneName, (SceneTransitionType)tr.TransitionType);
+                loader.ChangeSceneAsync(tr.SceneName, (SceneTransitionType)tr.TransitionType, initLoading: comingFromTitle);
             }
             _log.LogInfo($"[SceneSync] Client transitioning to {tr.SceneName} (epoch={tr.SceneEpoch})");
         }
