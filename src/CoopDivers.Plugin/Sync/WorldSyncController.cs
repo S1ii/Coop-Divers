@@ -1,0 +1,188 @@
+using System.Collections.Generic;
+using BepInEx.Logging;
+using CoopDivers.Core.Protocol;
+using CoopDivers.Core.Session;
+using CoopDivers.Core.Transport;
+using CoopDivers.Core.World;
+using HarmonyLib;
+using Interaction.Escape;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace CoopDivers.Plugin.Sync;
+
+/// <summary>
+/// Unified world-object &amp; IInteractionObject synchronizer (pickups, chests, escape pods,
+/// mirrors, and puzzle states) backed by WorldInteractionLedger.
+/// </summary>
+public sealed class WorldSyncController
+{
+    public static WorldSyncController? Instance { get; private set; }
+
+    private readonly ManualLogSource _log;
+    private CoopSession? _session;
+    private readonly Dictionary<uint, PickupInstanceItem> _trackedPickups = new();
+    private bool _applyingRemote;
+
+    public WorldInteractionLedger Ledger { get; } = new();
+
+    public WorldSyncController(ManualLogSource log)
+    {
+        _log = log;
+        Instance = this;
+    }
+
+    public void Bind(CoopSession session)
+    {
+        _session = session;
+        Ledger.Reset();
+        _trackedPickups.Clear();
+    }
+
+    public void OnSceneReset()
+    {
+        Ledger.Reset();
+        _trackedPickups.Clear();
+    }
+
+    public void OnPeerLeft(PeerId peer) => Ledger.ReleaseAllForPeer(peer);
+
+    public static uint ComputeObjectId(Component comp)
+    {
+        if (comp == null) return 0;
+        var scene = comp.gameObject.scene.name ?? SceneManager.GetActiveScene().name ?? string.Empty;
+        var pos = comp.transform.position;
+        return DeterministicId.FromObject(scene, GetHierarchyPath(comp.transform), pos.x, pos.y);
+    }
+
+    private static string GetHierarchyPath(Transform t)
+    {
+        var stack = new Stack<string>();
+        var cur = t;
+        int depth = 0;
+        while (cur != null && depth++ < 8)
+        {
+            stack.Push(cur.name);
+            cur = cur.parent;
+        }
+        return string.Join("/", stack);
+    }
+
+    public bool AllowOrSyncPickupInteract(PickupInstanceItem item)
+    {
+        if (_applyingRemote || _session == null || !_session.IsConnected || item == null)
+            return true;
+
+        uint id = ComputeObjectId(item);
+        _trackedPickups[id] = item;
+
+        if (_session.Role == SessionRole.Host)
+        {
+            if (!Ledger.TryClaimAndConsume(id, PeerId.Host, oneShot: true))
+                return false;
+            _session.BroadcastAll(new WorldInteractionResultPacket
+            {
+                SceneEpoch = _session.SceneEpoch,
+                ObjectId = id,
+                GrantedPeerId = PeerId.Host.Value,
+                Approved = true,
+                Consumed = true
+            }, DeliveryChannel.ReliableOrdered);
+            return true;
+        }
+
+        // Client requests Host authorization before destroying pickup locally
+        _session.SendTo(PeerId.Host, new WorldInteractionRequestPacket
+        {
+            SceneEpoch = _session.SceneEpoch,
+            ObjectId = id,
+            Kind = 0
+        }, DeliveryChannel.ReliableOrdered);
+        return false;
+    }
+
+    public void NotifyEscapeTriggered(string kind, Component comp)
+    {
+        if (_session == null || !_session.IsConnected) return;
+        uint id = ComputeObjectId(comp);
+        if (_session.Role == SessionRole.Host)
+        {
+            _session.BroadcastAll(new WorldObjectStatePacket
+            {
+                SceneEpoch = _session.SceneEpoch,
+                ObjectId = id,
+                StateValue = 1,
+                Active = false
+            }, DeliveryChannel.ReliableOrdered);
+        }
+        else
+        {
+            _session.SendTo(PeerId.Host, new WorldInteractionRequestPacket
+            {
+                SceneEpoch = _session.SceneEpoch,
+                ObjectId = id,
+                Kind = 2
+            }, DeliveryChannel.ReliableOrdered);
+        }
+    }
+
+    public void HandlePacket(PeerId from, INetPacket pkt)
+    {
+        if (_session == null) return;
+        switch (pkt)
+        {
+            case WorldInteractionRequestPacket req when _session.Role == SessionRole.Host:
+                bool approved = Ledger.TryClaimAndConsume(req.ObjectId, from, oneShot: true);
+                var res = new WorldInteractionResultPacket
+                {
+                    SceneEpoch = req.SceneEpoch,
+                    ObjectId = req.ObjectId,
+                    GrantedPeerId = from.Value,
+                    Approved = approved,
+                    Consumed = approved
+                };
+                _session.BroadcastAll(res, DeliveryChannel.ReliableOrdered);
+                if (approved && _trackedPickups.TryGetValue(req.ObjectId, out var hostItem) && hostItem != null)
+                {
+                    _applyingRemote = true;
+                    try { hostItem.DestroyItem(); }
+                    finally { _applyingRemote = false; }
+                }
+                break;
+
+            case WorldInteractionResultPacket result when _session.Role == SessionRole.Client:
+                if (result.Consumed && _trackedPickups.TryGetValue(result.ObjectId, out var item) && item != null)
+                {
+                    _applyingRemote = true;
+                    try
+                    {
+                        if (result.Approved && result.GrantedPeerId == _session.LocalPeerId.Value &&
+                            Singleton<InGameManager>.hasInstance && Singleton<InGameManager>.Instance.playerCharacter != null)
+                        {
+                            item.SuccessInteract(Singleton<InGameManager>.Instance.playerCharacter);
+                        }
+                        else
+                        {
+                            item.DestroyItem();
+                        }
+                    }
+                    finally { _applyingRemote = false; }
+                }
+                break;
+        }
+    }
+}
+
+[HarmonyPatch(typeof(PickupInstanceItem), nameof(PickupInstanceItem.SuccessInteract))]
+internal static class PickupInteractSyncPatch
+{
+    private static bool Prefix(PickupInstanceItem __instance) =>
+        WorldSyncController.Instance?.AllowOrSyncPickupInteract(__instance) ?? true;
+}
+
+[HarmonyPatch(typeof(EscapePodZone), nameof(EscapePodZone.SuccessInteract))]
+internal static class EscapePodSyncPatch
+{
+    private static void Postfix(EscapePodZone __instance) =>
+        WorldSyncController.Instance?.NotifyEscapeTriggered("EscapePod", __instance);
+}

@@ -1,0 +1,14 @@
+<Project>
+  <PropertyGroup>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Deterministic>true</Deterministic>
+    <Version>2.0.0-alpha.1</Version>
+    <Authors>S1ii</Authors>
+    <Company>CoopDivers</Company>
+    <GameInstallPath Condition="'$(GameInstallPath)' == '' and Exists('$(MSBuildThisFileDirectory)..\DaveTheDiver.exe')">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..'))</GameInstallPath>
+    <GameInstallPath Condition="'$(GameInstallPath)' == '' and Exists('D:\SteamLibrary\steamapps\common\Dave the Diver\DaveTheDiver.exe')">D:\SteamLibrary\steamapps\common\Dave the Diver</GameInstallPath>
+    <DeployPlugin Condition="'$(DeployPlugin)' == ''">false</DeployPlugin>
+  </PropertyGroup>
+</Project>

@@ -1,0 +1,322 @@
+using System;
+using System.Collections.Generic;
+using BepInEx.Logging;
+using CoopDivers.Core.Protocol;
+using CoopDivers.Core.Session;
+using CoopDivers.Core.Transport;
+using CoopDivers.Core.World;
+using DR.AI;
+using HarmonyLib;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace CoopDivers.Plugin.Sync;
+
+/// <summary>
+/// Host-authoritative Fish AI replication across FishAISystem and SABaseFishSystem.
+/// Host runs AI &amp; physics, broadcasts compact batches (15 Hz), and validates client damage/loot.
+/// </summary>
+public sealed class FishSyncController
+{
+    public static FishSyncController? Instance { get; private set; }
+
+    private sealed class ClientFishTarget
+    {
+        public FishAISystem Fish = null!;
+        public Vector3 TargetPos;
+        public float TargetRot;
+        public bool FlipX;
+        public bool IsDead;
+    }
+
+    private readonly ManualLogSource _log;
+    private CoopSession? _session;
+    private readonly Dictionary<uint, FishAISystem> _hostFish = new();
+    private readonly Dictionary<uint, ClientFishTarget> _clientFish = new();
+    private readonly Dictionary<int, uint> _instanceIdToFishId = new();
+    private double _lastScan;
+    private double _lastBatchSend;
+    private uint _tick;
+    private bool _applyingRemote;
+
+    public FishAuthorityLedger Ledger { get; } = new();
+    public int TrackedFishCount => _session?.Role == SessionRole.Host ? _hostFish.Count : _clientFish.Count;
+
+    public FishSyncController(ManualLogSource log)
+    {
+        _log = log;
+        Instance = this;
+    }
+
+    public void Bind(CoopSession session)
+    {
+        _session = session;
+        ResetScene();
+    }
+
+    public void ResetScene()
+    {
+        _hostFish.Clear();
+        _clientFish.Clear();
+        _instanceIdToFishId.Clear();
+        Ledger.Clear();
+    }
+
+    public void OnPeerLeft(PeerId peer) => Ledger.ReleaseAllHooksForPeer(peer);
+
+    public uint GetOrRegisterFishId(FishAISystem fish)
+    {
+        int iid = fish.GetInstanceID();
+        if (_instanceIdToFishId.TryGetValue(iid, out var existing))
+            return existing;
+
+        var scene = fish.gameObject.scene.name ?? SceneManager.GetActiveScene().name ?? string.Empty;
+        var p = fish.transform.position;
+        uint id = DeterministicId.FromFishSpawn(scene, fish.gameObject.name, Mathf.RoundToInt(p.x * 2f) * 1000 + Mathf.RoundToInt(p.y * 2f), fish.FishDataTID);
+        while (_hostFish.ContainsKey(id) && _hostFish[id] != fish)
+            id++;
+        _instanceIdToFishId[iid] = id;
+        return id;
+    }
+
+    public void Tick(double now, float dt)
+    {
+        if (_session == null || !_session.IsConnected) return;
+
+        if (now - _lastScan >= 0.5)
+        {
+            _lastScan = now;
+            ScanSceneFish();
+        }
+
+        if (_session.Role == SessionRole.Host)
+        {
+            if (now - _lastBatchSend >= 0.066) // ~15 Hz
+            {
+                _lastBatchSend = now;
+                SendHostFishBatches();
+            }
+        }
+        else if (_session.Role == SessionRole.Client)
+        {
+            InterpolateClientFish(dt);
+        }
+    }
+
+    private void ScanSceneFish()
+    {
+        if (!Singleton<InGameManager>.hasInstance) return;
+        var all = UnityEngine.Object.FindObjectsByType<FishAISystem>(FindObjectsSortMode.None);
+        if (_session?.Role == SessionRole.Host)
+        {
+            foreach (var f in all)
+            {
+                if (f == null || !f.gameObject.activeInHierarchy) continue;
+                uint id = GetOrRegisterFishId(f);
+                _hostFish[id] = f;
+                Ledger.RegisterOrUpdate(id, f.FishDataTID, ReadFishHp(f, out float maxHp), maxHp);
+            }
+        }
+        else if (_session?.Role == SessionRole.Client)
+        {
+            foreach (var f in all)
+            {
+                if (f == null || !f.gameObject.activeInHierarchy) continue;
+                uint id = GetOrRegisterFishId(f);
+                if (!_clientFish.ContainsKey(id))
+                {
+                    _clientFish[id] = new ClientFishTarget
+                    {
+                        Fish = f,
+                        TargetPos = f.transform.position,
+                        TargetRot = f.transform.eulerAngles.z
+                    };
+                }
+            }
+        }
+    }
+
+    private void SendHostFishBatches()
+    {
+        if (_session == null || _hostFish.Count == 0) return;
+        _tick++;
+        var batch = new List<FishSnapshotEntry>(24);
+        var deadIds = new List<uint>();
+
+        foreach (var kv in _hostFish)
+        {
+            var f = kv.Value;
+            if (f == null)
+            {
+                deadIds.Add(kv.Key);
+                continue;
+            }
+            if (!f.gameObject.activeInHierarchy) continue;
+
+            float hp = ReadFishHp(f, out float maxHp);
+            var rb = f.GetComponent<Rigidbody2D>();
+            var sr = f.GetComponentInChildren<SpriteRenderer>();
+            byte flags = 0;
+            if (f.IsCorpseRP != null && f.IsCorpseRP.Value) flags |= 2;
+            if (hp <= 0f) flags |= 1;
+
+            ushort hookedBy = 0;
+            if (Ledger.TryGet(kv.Key, out var rec))
+                hookedBy = rec.HookedBy.Value;
+
+            batch.Add(new FishSnapshotEntry
+            {
+                FishId = kv.Key,
+                FishTid = f.FishDataTID,
+                X = f.transform.position.x,
+                Y = f.transform.position.y,
+                Vx = rb != null ? rb.linearVelocity.x : 0f,
+                Vy = rb != null ? rb.linearVelocity.y : 0f,
+                RotationDeg = f.transform.eulerAngles.z,
+                FlipX = sr != null && sr.flipX,
+                Hp = hp,
+                MaxHp = maxHp,
+                Flags = flags,
+                HookedByPeerId = hookedBy
+            });
+
+            if (batch.Count >= 24)
+            {
+                _session.BroadcastAll(new FishSnapshotBatchPacket
+                {
+                    SceneEpoch = _session.SceneEpoch,
+                    Tick = _tick,
+                    Entries = batch.ToArray()
+                }, DeliveryChannel.Unreliable);
+                batch.Clear();
+            }
+        }
+
+        if (batch.Count > 0)
+        {
+            _session.BroadcastAll(new FishSnapshotBatchPacket
+            {
+                SceneEpoch = _session.SceneEpoch,
+                Tick = _tick,
+                Entries = batch.ToArray()
+            }, DeliveryChannel.Unreliable);
+        }
+
+        foreach (var id in deadIds) _hostFish.Remove(id);
+    }
+
+    private void InterpolateClientFish(float dt)
+    {
+        foreach (var target in _clientFish.Values)
+        {
+            if (target.Fish == null || !target.Fish.gameObject.activeInHierarchy) continue;
+            var pos = target.Fish.transform.position;
+            if ((pos - target.TargetPos).sqrMagnitude > 100f)
+                target.Fish.transform.position = target.TargetPos;
+            else
+                target.Fish.transform.position = Vector3.Lerp(pos, target.TargetPos, Mathf.Clamp01(dt * 14f));
+        }
+    }
+
+    public bool AllowOrForwardFishDamage(FishAISystem fish, int damage, int attackType)
+    {
+        if (_applyingRemote || _session == null || !_session.IsConnected || fish == null)
+            return true;
+
+        uint id = GetOrRegisterFishId(fish);
+        if (_session.Role == SessionRole.Host)
+        {
+            Ledger.TryApplyDamage(id, damage, PeerId.Host, out bool killed, out _);
+            if (killed)
+            {
+                _session.BroadcastAll(new FishLifecyclePacket
+                {
+                    SceneEpoch = _session.SceneEpoch,
+                    FishId = id,
+                    EventKind = 0,
+                    ActorPeerId = PeerId.Host.Value
+                }, DeliveryChannel.ReliableOrdered);
+            }
+            return true;
+        }
+
+        // Client forwards damage request to Host instead of mutating local fish HP authoritatively
+        _session.SendTo(PeerId.Host, new FishDamageRequestPacket
+        {
+            SceneEpoch = _session.SceneEpoch,
+            FishId = id,
+            Damage = damage,
+            AttackType = attackType
+        }, DeliveryChannel.ReliableOrdered);
+        return false;
+    }
+
+    public void HandlePacket(PeerId from, INetPacket pkt)
+    {
+        if (_session == null) return;
+        switch (pkt)
+        {
+            case FishDamageRequestPacket dmg when _session.Role == SessionRole.Host:
+                if (_hostFish.TryGetValue(dmg.FishId, out var hostFish) && hostFish != null)
+                {
+                    _applyingRemote = true;
+                    try
+                    {
+                        hostFish.SetHPDamage(Mathf.Max(1, Mathf.RoundToInt(dmg.Damage)), EElement.None, (AttackType)dmg.AttackType);
+                        var attackerTransform = DiverSyncController.Instance?.FindNearestAliveDiverTransform(hostFish.transform.position);
+                        if (attackerTransform != null)
+                            hostFish.OnUnderAttack(attackerTransform);
+                    }
+                    finally { _applyingRemote = false; }
+                }
+                break;
+
+            case FishSnapshotBatchPacket batch when _session.Role == SessionRole.Client:
+                foreach (var e in batch.Entries)
+                {
+                    if (_clientFish.TryGetValue(e.FishId, out var ct) && ct.Fish != null)
+                    {
+                        ct.TargetPos = new Vector3(e.X, e.Y, ct.Fish.transform.position.z);
+                        ct.TargetRot = e.RotationDeg;
+                        ct.FlipX = e.FlipX;
+                        ct.IsDead = (e.Flags & 1) != 0;
+                    }
+                }
+                break;
+
+            case FishLifecyclePacket lc when _session.Role == SessionRole.Client:
+                if (_clientFish.TryGetValue(lc.FishId, out var cf) && cf.Fish != null)
+                {
+                    _applyingRemote = true;
+                    try
+                    {
+                        if (lc.EventKind == 0) cf.Fish.SetDeadForce();
+                        else if (lc.EventKind == 3) cf.Fish.DestroySelf();
+                    }
+                    finally { _applyingRemote = false; }
+                }
+                break;
+        }
+    }
+
+    private static float ReadFishHp(FishAISystem f, out float maxHp)
+    {
+        try
+        {
+            maxHp = f.MaxHP > 0f ? f.MaxHP : 100f;
+            return f.HP;
+        }
+        catch
+        {
+            maxHp = 100f;
+            return 100f;
+        }
+    }
+}
+
+[HarmonyPatch(typeof(FishAISystem), nameof(FishAISystem.SetHPDamage))]
+internal static class FishDamageSyncPatch
+{
+    private static bool Prefix(FishAISystem __instance, int damage, AttackType attackType) =>
+        FishSyncController.Instance?.AllowOrForwardFishDamage(__instance, damage, (int)attackType) ?? true;
+}

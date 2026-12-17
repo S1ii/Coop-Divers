@@ -1,0 +1,51 @@
+using BepInEx;
+using BepInEx.Configuration;
+using BepInEx.Unity.Mono;
+using CoopDivers.Plugin.Sync;
+using UnityEngine;
+
+namespace CoopDivers.Plugin.Bootstrap;
+
+[BepInPlugin(PluginGuid, PluginName, PluginVersion)]
+public sealed class Plugin : BaseUnityPlugin
+{
+    public const string PluginGuid = "dev.coopdivers.v2";
+    public const string PluginName = "Coop Divers v2 (Unity 6 Mono)";
+    public const string PluginVersion = "2.0.0";
+
+    private ConfigEntry<string> _playerNameConfig = null!;
+    private HarmonyPatchRegistry _patchRegistry = null!;
+
+    private void Awake()
+    {
+        SilentBackgroundMode.DetectAndInitialize();
+        Application.runInBackground = true;
+
+        _playerNameConfig = Config.Bind("General", "PlayerName", string.Empty,
+            "Display name in co-op lobby (blank uses Steam persona name)");
+
+        _patchRegistry = new HarmonyPatchRegistry(PluginGuid, Logger);
+        _patchRegistry.ApplyModule("Time", typeof(TimeManagerStopPatch), typeof(TimeManagerSetScalePatch));
+        _patchRegistry.ApplyModule("Scene", typeof(SceneContextUnloadablePatch), typeof(SceneLoaderChangeScenePatch), typeof(SceneLoaderGoToLevelPatch));
+        _patchRegistry.ApplyModule("Diver", typeof(GunWeaponFireSyncPatch), typeof(HarpoonHookSyncPatch));
+        _patchRegistry.ApplyModule("World", typeof(PickupInteractSyncPatch), typeof(EscapePodSyncPatch));
+        _patchRegistry.ApplyModule("Fish", typeof(FishDamageSyncPatch));
+        _patchRegistry.ApplyModule("Boss.Classic", typeof(ClassicBossDamagePatch));
+        _patchRegistry.ApplyModule("SushiBar", typeof(SushiCustomerServedPatch), typeof(SushiTableCleanPatch));
+        _patchRegistry.ApplyModule("Save", typeof(IngredientsAddSyncPatch));
+        _patchRegistry.ApplyModule("Story", typeof(DayManagerProceedPatch), typeof(DialogueSkipSyncPatch));
+
+        var hostObj = new GameObject("CoopDivers_Runtime");
+        hostObj.hideFlags = HideFlags.HideAndDontSave;
+        DontDestroyOnLoad(hostObj);
+        var runtime = hostObj.AddComponent<CoopRuntimeBehaviour>();
+        runtime.Initialize(Logger, _patchRegistry, _playerNameConfig.Value);
+
+        Logger.LogInfo($"{PluginName} v{PluginVersion} loaded! Unity {Application.unityVersion} | Patches bound: {_patchRegistry.TotalPatchedMethods} (failed modules: {_patchRegistry.FailedModules})");
+    }
+
+    private void OnDestroy()
+    {
+        _patchRegistry?.UnpatchAll();
+    }
+}

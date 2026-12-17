@@ -1,0 +1,57 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <AssemblyName>CoopDivers.Plugin</AssemblyName>
+    <RootNamespace>CoopDivers.Plugin</RootNamespace>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+    <ManagedDir>$(GameInstallPath)\DaveTheDiver_Data\Managed</ManagedDir>
+    <BepInExCoreDir>$(GameInstallPath)\BepInEx\core</BepInExCoreDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\CoopDivers.Core\CoopDivers.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- BepInEx 6 Unity.Mono + HarmonyX -->
+    <Reference Include="0Harmony" HintPath="$(BepInExCoreDir)\0Harmony.dll" Private="false" />
+    <Reference Include="BepInEx.Core" HintPath="$(BepInExCoreDir)\BepInEx.Core.dll" Private="false" />
+    <Reference Include="BepInEx.Unity.Common" HintPath="$(BepInExCoreDir)\BepInEx.Unity.Common.dll" Private="false" />
+    <Reference Include="BepInEx.Unity.Mono" HintPath="$(BepInExCoreDir)\BepInEx.Unity.Mono.dll" Private="false" />
+
+    <!-- Dave the Diver Mono Assemblies (Unity 6000.0.83f1) -->
+    <Reference Include="Assembly-CSharp" HintPath="$(ManagedDir)\Assembly-CSharp.dll" Private="false" />
+    <Reference Include="Assembly-CSharp-firstpass" HintPath="$(ManagedDir)\Assembly-CSharp-firstpass.dll" Private="false" />
+    <Reference Include="com.rlabrecque.steamworks.net" HintPath="$(ManagedDir)\com.rlabrecque.steamworks.net.dll" Private="false" />
+    <Reference Include="InputSystemWrapper" HintPath="$(ManagedDir)\InputSystemWrapper.dll" Private="false" />
+    <Reference Include="UniRx" HintPath="$(ManagedDir)\UniRx.dll" Private="false" />
+    <Reference Include="Sirenix.Serialization" HintPath="$(ManagedDir)\Sirenix.Serialization.dll" Private="false" />
+    <Reference Include="BehaviorDesigner.Runtime" HintPath="$(ManagedDir)\BehaviorDesigner.Runtime.dll" Private="false" />
+    <Reference Include="WeaponSystem" HintPath="$(ManagedDir)\WeaponSystem.dll" Private="false" />
+    <Reference Include="Interaction" HintPath="$(ManagedDir)\Interaction.dll" Private="false" />
+    <Reference Include="Unity.TextMeshPro" HintPath="$(ManagedDir)\Unity.TextMeshPro.dll" Private="false" />
+    <Reference Include="Unity.ResourceManager" HintPath="$(ManagedDir)\Unity.ResourceManager.dll" Private="false" />
+    <Reference Include="Unity.Addressables" HintPath="$(ManagedDir)\Unity.Addressables.dll" Private="false" />
+
+    <!-- Unity 6 Modules -->
+    <Reference Include="UnityEngine" HintPath="$(ManagedDir)\UnityEngine.dll" Private="false" />
+    <Reference Include="UnityEngine.CoreModule" HintPath="$(ManagedDir)\UnityEngine.CoreModule.dll" Private="false" />
+    <Reference Include="UnityEngine.AnimationModule" HintPath="$(ManagedDir)\UnityEngine.AnimationModule.dll" Private="false" />
+    <Reference Include="UnityEngine.AudioModule" HintPath="$(ManagedDir)\UnityEngine.AudioModule.dll" Private="false" />
+    <Reference Include="UnityEngine.DirectorModule" HintPath="$(ManagedDir)\UnityEngine.DirectorModule.dll" Private="false" />
+    <Reference Include="UnityEngine.Physics2DModule" HintPath="$(ManagedDir)\UnityEngine.Physics2DModule.dll" Private="false" />
+    <Reference Include="UnityEngine.InputLegacyModule" HintPath="$(ManagedDir)\UnityEngine.InputLegacyModule.dll" Private="false" />
+    <Reference Include="UnityEngine.IMGUIModule" HintPath="$(ManagedDir)\UnityEngine.IMGUIModule.dll" Private="false" />
+    <Reference Include="UnityEngine.TextRenderingModule" HintPath="$(ManagedDir)\UnityEngine.TextRenderingModule.dll" Private="false" />
+    <Reference Include="UnityEngine.UI" HintPath="$(ManagedDir)\UnityEngine.UI.dll" Private="false" />
+    <Reference Include="UnityEngine.UIModule" HintPath="$(ManagedDir)\UnityEngine.UIModule.dll" Private="false" />
+  </ItemGroup>
+
+  <Target Name="DeployPluginFiles" AfterTargets="Build" Condition="'$(DeployPlugin)' == 'true'">
+    <PropertyGroup>
+      <PluginDest>$(GameInstallPath)\BepInEx\plugins\CoopDivers</PluginDest>
+    </PropertyGroup>
+    <MakeDir Directories="$(PluginDest)" />
+    <Copy SourceFiles="$(TargetPath);$(TargetDir)CoopDivers.Core.dll" DestinationFolder="$(PluginDest)" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

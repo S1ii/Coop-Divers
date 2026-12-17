@@ -1,47 +1,26 @@
 param(
-    [ValidateSet('Debug', 'Release')]
-    [string]$Configuration = 'Release',
-    [string]$Version = '',
-    [string]$OutputDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'artifacts')
+    [string]$Configuration = "Release",
+    [string]$GameInstallPath = ""
 )
 
-$ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $PSScriptRoot
-$dll = Join-Path $root "bin\$Configuration\net6.0\DaveTheDiverMP.dll"
-if (-not (Test-Path $dll)) {
-    throw "Build output is missing: $dll"
-}
+$ErrorActionPreference = "Stop"
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$outDir = Join-Path $repoRoot "artifacts"
+$stageDir = Join-Path $outDir "stage\BepInEx\plugins\CoopDivers"
 
-$OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
-New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
-$stage = Join-Path ([IO.Path]::GetTempPath()) "DaveTheDiverMP-package-$PID-$([Guid]::NewGuid().ToString('N'))"
-$pluginDir = Join-Path $stage 'BepInEx\plugins\DaveTheDiverMP'
-New-Item -ItemType Directory -Force -Path $pluginDir | Out-Null
+if (Test-Path $stageDir) { Remove-Item (Join-Path $outDir "stage") -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-try {
-    Copy-Item $dll (Join-Path $pluginDir 'DaveTheDiverMP.dll')
-    Copy-Item (Join-Path $root 'LICENSE') (Join-Path $pluginDir 'LICENSE.txt')
-    if ([string]::IsNullOrWhiteSpace($Version)) {
-        [xml]$project = Get-Content (Join-Path $root 'DaveTheDiverMP.csproj')
-        $Version = [string]$project.Project.PropertyGroup.Version
-    }
-    $Version = $Version.Trim().TrimStart('v')
-    if ([string]::IsNullOrWhiteSpace($Version)) {
-        $Version = [Reflection.AssemblyName]::GetAssemblyName($dll).Version.ToString()
-    }
-    $archive = Join-Path $OutputDirectory "DaveTheDiverMP-$Version.zip"
-    if (Test-Path $archive) { Remove-Item -LiteralPath $archive -Force }
-    Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $archive
-    $hash = Get-FileHash -Algorithm SHA256 -LiteralPath $archive
-    $checksum = "$($hash.Hash.ToLowerInvariant())  $(Split-Path -Leaf $archive)"
-    Set-Content -LiteralPath "$archive.sha256" -Value $checksum -Encoding ASCII
-    Write-Host "Created $archive"
-    Write-Host "Created $archive.sha256"
-}
-finally {
-    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
-    $stagePath = [IO.Path]::GetFullPath($stage)
-    if ($stagePath.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path $stagePath)) {
-        Remove-Item -LiteralPath $stagePath -Recurse -Force
-    }
-}
+$buildArgs = @("build", (Join-Path $repoRoot "src\CoopDivers.Plugin\CoopDivers.Plugin.csproj"), "-c", $Configuration, "-p:DeployPlugin=false")
+if ($GameInstallPath) { $buildArgs += "-p:GameInstallPath=$GameInstallPath" }
+& dotnet @buildArgs
+if ($LASTEXITCODE -ne 0) { throw "Build failed!" }
+
+$binDir = Join-Path $repoRoot "src\CoopDivers.Plugin\bin\$Configuration\netstandard2.1"
+Copy-Item (Join-Path $binDir "CoopDivers.Plugin.dll") $stageDir
+Copy-Item (Join-Path $binDir "CoopDivers.Core.dll") $stageDir
+
+$zipPath = Join-Path $outDir "CoopDivers-v2-Mono.zip"
+if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+Compress-Archive -Path (Join-Path $outDir "stage\*") -DestinationPath $zipPath
+Write-Host "Packaged: $zipPath" -ForegroundColor Green
