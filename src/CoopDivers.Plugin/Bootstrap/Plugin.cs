@@ -34,7 +34,8 @@ public sealed class Plugin : BaseUnityPlugin
             typeof(SceneLoaderChangeScenePatch),
             typeof(SceneLoaderGoToLevelPatch),
             typeof(LobbyDiveStartGuardPatch),
-            typeof(InGameGoToLobbySyncPatch));
+            typeof(InGameGoToLobbySyncPatch),
+            typeof(SceneLoaderGoToBossPatch));
         _patchRegistry.ApplyModule("Diver",
             typeof(GunWeaponFireSyncPatch),
             typeof(HarpoonHookSyncPatch),
@@ -42,7 +43,9 @@ public sealed class Plugin : BaseUnityPlugin
             typeof(HarpoonFinishRecallSyncPatch),
             typeof(HarpoonResetSyncPatch),
             typeof(PlayerCoopDownedInterceptPatch),
-            typeof(MeleeWeaponSwingSyncPatch));
+            typeof(MeleeWeaponSwingSyncPatch),
+            typeof(SubHelperUseSyncPatch),
+            typeof(LiftDroneAppearSyncPatch));
         _patchRegistry.ApplyModule("World",
             typeof(PickupInteractSyncPatch),
             typeof(EscapePodSyncPatch),
@@ -95,7 +98,11 @@ public sealed class Plugin : BaseUnityPlugin
             typeof(MissionAcceptSyncPatch),
             typeof(TutorialProceedSyncPatch),
             typeof(ChoiceDialogueFirstSyncPatch),
-            typeof(ChoiceDialogueSecondSyncPatch));
+            typeof(ChoiceDialogueSecondSyncPatch),
+            typeof(TimelinePlaySyncPatch),
+            typeof(TimelineSkipSyncPatch),
+            typeof(StealthGameOverSyncPatch),
+            typeof(StealthRestartSyncPatch));
         _patchRegistry.ApplyModule("Progression",
             typeof(MissionUpdateProgressSyncPatch),
             typeof(MissionSetConditionSyncPatch),

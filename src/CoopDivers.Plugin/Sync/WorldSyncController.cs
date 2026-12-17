@@ -167,6 +167,11 @@ public sealed class WorldSyncController
     {
         if (_session == null || !_session.IsConnected) return;
         uint id = ComputeObjectId(comp);
+        string myName = _session.Peers.TryGetValue(_session.LocalPeerId, out var me) ? me.Name : "Diver";
+        string via = kind == "EscapeMirror"
+            ? UI.NativeCoopTheme.L("зеркало", "Mirror")
+            : UI.NativeCoopTheme.L("спасательную капсулу", "Escape Pod");
+
         if (_session.Role == SessionRole.Host)
         {
             _session.BroadcastAll(new WorldObjectStatePacket
@@ -176,15 +181,22 @@ public sealed class WorldSyncController
                 StateValue = 1,
                 Active = false
             }, DeliveryChannel.ReliableOrdered);
+            _session.SendChat(UI.NativeCoopTheme.L(
+                $"{myName} активировал {via} — возвращаемся на лодку!",
+                $"{myName} activated {via} — extracting party to Boat!"));
         }
         else
         {
+            // Split-exit safe flow: Client extracts cleanly to Boat with pooled catches WITHOUT kicking Host out of the dive!
             _session.SendTo(PeerId.Host, new WorldInteractionRequestPacket
             {
                 SceneEpoch = _session.SceneEpoch,
                 ObjectId = id,
                 Kind = kind == "EscapeMirror" ? (byte)3 : (byte)2
             }, DeliveryChannel.ReliableOrdered);
+            _session.SendChat(UI.NativeCoopTheme.L(
+                $"{myName} поднялся на лодку через {via} (улов сохранён).",
+                $"{myName} extracted to Boat via {via} (catches pooled)."));
         }
     }
 

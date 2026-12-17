@@ -1,3 +1,4 @@
+using System;
 using BepInEx.Logging;
 using CoopDivers.Core.Protocol;
 using CoopDivers.Core.Session;
@@ -7,8 +8,9 @@ using HarmonyLib;
 namespace CoopDivers.Plugin.Sync;
 
 /// <summary>
-/// Host-authoritative synchronization for DayManager phase progression, DialogueManager
-/// advancement/skips/completion, ScenarioManager sequence milestones, and MissionManager accepts.
+/// Synchronizes DayManager phase progression, DialogueManager advancement/skips/choices,
+/// ScenarioManager milestones, MissionManager accepts, TutorialManager steps,
+/// TimelineManager cutscenes (Play &amp; Skip), and StealthContentsManager GameOver/Restart.
 /// </summary>
 public sealed class StorySyncController
 {
@@ -52,8 +54,7 @@ public sealed class StorySyncController
             _session.BroadcastAll(new DialogueSyncPacket { Action = 1 }, DeliveryChannel.ReliableOrdered);
             return true;
         }
-        // Allow Client to locally advance their own dialogue cleanly as well (never freeze Space/Click!),
-        // while Host advancing still advances everyone in lockstep.
+        // Allow Client to advance locally too so Space/Click never feels frozen
         return true;
     }
 
@@ -81,11 +82,34 @@ public sealed class StorySyncController
 
     public void NotifyTutorialProceeded(TutorialStep step)
     {
-        // Let BOTH Host and Client see EVERY tutorial popup, arrow, and waypoint natively,
-        // and sync step completion whenever either player completes a tutorial milestone!
         if (_applyingRemote || _session == null || !_session.IsConnected)
             return;
         var pkt = new StoryEventPacket { Kind = 2, BundleId = step.ToString() };
+        if (_session.Role == SessionRole.Host)
+            _session.BroadcastAll(pkt, DeliveryChannel.ReliableOrdered);
+        else
+            _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
+    }
+
+    public void NotifyTimelinePlayed(int tid)
+    {
+        if (_applyingRemote || _session == null || !_session.IsConnected || _session.Role != SessionRole.Host || tid <= 0)
+            return;
+        _session.BroadcastAll(new TimelineSyncPacket { TimelineTid = tid, Action = 0 }, DeliveryChannel.ReliableOrdered);
+    }
+
+    public void NotifyTimelineSkipped()
+    {
+        if (_applyingRemote || _session == null || !_session.IsConnected || _session.Role != SessionRole.Host)
+            return;
+        _session.BroadcastAll(new TimelineSyncPacket { TimelineTid = 0, Action = 2 }, DeliveryChannel.ReliableOrdered);
+    }
+
+    public void NotifyStealthEvent(byte kind)
+    {
+        // kind 3 = Stealth spotted / GameOver, kind 4 = Stealth Retry/Restart
+        if (_applyingRemote || _session == null || !_session.IsConnected) return;
+        var pkt = new StoryEventPacket { Kind = kind, BundleId = "Stealth" };
         if (_session.Role == SessionRole.Host)
             _session.BroadcastAll(pkt, DeliveryChannel.ReliableOrdered);
         else
@@ -169,7 +193,7 @@ public sealed class StorySyncController
                     finally { _applyingRemote = false; }
                 }
                 else if (ev.Kind == 2 && SingletonNoMono<TutorialManager>.hasInstance
-                         && System.Enum.TryParse<TutorialStep>(ev.BundleId, out var tStep))
+                         && Enum.TryParse<TutorialStep>(ev.BundleId, out var tStep))
                 {
                     if (_session.Role == SessionRole.Host)
                         _session.BroadcastExcept(from, ev, DeliveryChannel.ReliableOrdered);
@@ -181,6 +205,41 @@ public sealed class StorySyncController
                         finally { _applyingRemote = false; }
                     }
                 }
+                else if (ev.Kind == 3 && Singleton<StealthContentsManager>.hasInstance)
+                {
+                    if (_session.Role == SessionRole.Host)
+                        _session.BroadcastExcept(from, ev, DeliveryChannel.ReliableOrdered);
+                    _applyingRemote = true;
+                    try { Singleton<StealthContentsManager>.Instance.GameOver(); }
+                    finally { _applyingRemote = false; }
+                }
+                else if (ev.Kind == 4 && Singleton<StealthContentsManager>.hasInstance)
+                {
+                    if (_session.Role == SessionRole.Host)
+                        _session.BroadcastExcept(from, ev, DeliveryChannel.ReliableOrdered);
+                    _applyingRemote = true;
+                    try { Singleton<StealthContentsManager>.Instance.RestartGame(); }
+                    finally { _applyingRemote = false; }
+                }
+                break;
+
+            case TimelineSyncPacket tl when _session.Role == SessionRole.Client:
+                _applyingRemote = true;
+                try
+                {
+                    if (tl.Action == 0 && tl.TimelineTid > 0)
+                    {
+                        var cur = TimelineManager.Instance?.currentTimeline;
+                        if (cur == null || cur.TimelineID != tl.TimelineTid)
+                            TimelineManager.Instance?.Play(tl.TimelineTid, null, null);
+                    }
+                    else if (tl.Action == 2)
+                    {
+                        TimelineManager.Instance?.currentTimeline?.Skip();
+                    }
+                }
+                catch { }
+                finally { _applyingRemote = false; }
                 break;
 
             case DialogueChoicePacket vote when _session.Role == SessionRole.Host && vote.IsAdvanceVote:
@@ -258,4 +317,33 @@ internal static class ChoiceDialogueSecondSyncPatch
 {
     private static bool Prefix() =>
         StorySyncController.Instance?.AllowOrSyncDialogueChoice(1) ?? true;
+}
+
+[HarmonyPatch(typeof(TimelineManager), nameof(TimelineManager.Play),
+    new[] { typeof(int), typeof(Action), typeof(Action<bool>), typeof(bool), typeof(UnityEngine.Vector3?) })]
+internal static class TimelinePlaySyncPatch
+{
+    private static void Postfix(int tid) =>
+        StorySyncController.Instance?.NotifyTimelinePlayed(tid);
+}
+
+[HarmonyPatch(typeof(TimelineController), nameof(TimelineController.Skip))]
+internal static class TimelineSkipSyncPatch
+{
+    private static void Prefix() =>
+        StorySyncController.Instance?.NotifyTimelineSkipped();
+}
+
+[HarmonyPatch(typeof(StealthContentsManager), nameof(StealthContentsManager.GameOver))]
+internal static class StealthGameOverSyncPatch
+{
+    private static void Postfix() =>
+        StorySyncController.Instance?.NotifyStealthEvent(3);
+}
+
+[HarmonyPatch(typeof(StealthContentsManager), nameof(StealthContentsManager.RestartGame))]
+internal static class StealthRestartSyncPatch
+{
+    private static void Postfix() =>
+        StorySyncController.Instance?.NotifyStealthEvent(4);
 }

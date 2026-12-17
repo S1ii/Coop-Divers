@@ -5,6 +5,7 @@ using CoopDivers.Core.Protocol;
 using CoopDivers.Core.Session;
 using CoopDivers.Core.Transport;
 using CoopDivers.Core.World;
+using DR.AI;
 using HarmonyLib;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -256,7 +257,61 @@ public sealed class SceneSyncController
             case SceneTransitionPacket tr when _session.Role == SessionRole.Client:
                 ApplyClientSceneTransition(tr);
                 break;
+
+            case SceneTransitionPacket tr when _session.Role == SessionRole.Host && tr.SceneName.StartsWith("BOSS:", StringComparison.Ordinal):
+                // A Client entered a Boss Room -> pull Host & all other divers into that Boss Arena together!
+                if (int.TryParse(tr.SceneName.Substring(5), out int bossInt))
+                {
+                    _session.BroadcastExcept(from, tr, DeliveryChannel.ReliableOrdered);
+                    ApplyBossArenaTransition((EnumBossFishType)bossInt, (SceneTransitionType)tr.TransitionType);
+                }
+                break;
         }
+    }
+
+    public bool AllowOrSyncBossSceneEntry(EnumBossFishType bossType, SceneTransitionType transitionType)
+    {
+        if (_applyingRemoteTransition || _session == null || !_session.IsConnected)
+            return true;
+
+        var pkt = new SceneTransitionPacket
+        {
+            SceneEpoch = _session.Role == SessionRole.Host ? _session.AdvanceSceneEpoch() : _session.SceneEpoch,
+            SceneName = $"BOSS:{(int)bossType}",
+            TransitionType = (int)transitionType,
+            RandomSeed = (int)(_session.SessionId ^ (uint)bossType)
+        };
+
+        if (_session.Role == SessionRole.Host)
+        {
+            HubAndSaveSyncController.Instance?.SendHostSaveBundleToAllClients();
+            _session.BroadcastAll(pkt, DeliveryChannel.ReliableOrdered);
+            _log.LogInfo($"[SceneSync] Host pulling entire party into Boss Arena: {bossType}");
+            return true;
+        }
+
+        // Client entered Boss Room -> ask Host to pull the whole party in!
+        _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
+        _log.LogInfo($"[SceneSync] Client requesting party pull-in to Boss Arena: {bossType}");
+        return true;
+    }
+
+    private void ApplyBossArenaTransition(EnumBossFishType bossType, SceneTransitionType transitionType)
+    {
+        try
+        {
+            var loader = Singleton<GlobalSceneLoader>.hasInstance
+                ? Singleton<GlobalSceneLoader>.Instance.sceneLoader
+                : UnityEngine.Object.FindFirstObjectByType<SceneLoader>();
+            if (loader == null) return;
+            _applyingRemoteTransition = true;
+            Bootstrap.CoopRuntimeBehaviour.Instance?.CloseLobbyModal();
+            try { SingletonNoMono<SceneContext>.Instance.InteractionObjectBackup(); } catch { }
+            loader.GoToBossScene(bossType, transitionType);
+            _log.LogInfo($"[SceneSync] Entered shared Boss Arena: {bossType}");
+        }
+        catch (Exception ex) { _log.LogWarning($"[SceneSync] Boss Arena transition failed: {ex.Message}"); }
+        finally { _applyingRemoteTransition = false; }
     }
 
     public bool AllowDiveStart()
@@ -283,6 +338,11 @@ public sealed class SceneSyncController
     {
         if (string.IsNullOrEmpty(tr.SceneName) || tr.SceneName == ActiveSceneName)
             return;
+        if (tr.SceneName.StartsWith("BOSS:", StringComparison.Ordinal) && int.TryParse(tr.SceneName.Substring(5), out int bossId))
+        {
+            ApplyBossArenaTransition((EnumBossFishType)bossId, (SceneTransitionType)tr.TransitionType);
+            return;
+        }
         try
         {
             var loader = Singleton<GlobalSceneLoader>.hasInstance
@@ -405,4 +465,11 @@ internal static class InGameGoToLobbySyncPatch
 {
     private static void Prefix() =>
         SceneSyncController.Instance?.OnHostReturnToLobby();
+}
+
+[HarmonyPatch(typeof(SceneLoader), nameof(SceneLoader.GoToBossScene))]
+internal static class SceneLoaderGoToBossPatch
+{
+    private static bool Prefix(EnumBossFishType bossType, SceneTransitionType transtionType) =>
+        SceneSyncController.Instance?.AllowOrSyncBossSceneEntry(bossType, transtionType) ?? true;
 }

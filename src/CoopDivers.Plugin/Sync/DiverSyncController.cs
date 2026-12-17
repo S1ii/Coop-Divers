@@ -209,6 +209,7 @@ public sealed class DiverSyncController
         }
 
         UpdateRemoteAvatars(activeScene, localSprite, dt);
+        TickRemoteGadgetFx(dt);
     }
 
     private void TickLocalHarpoonStream(double now)
@@ -532,8 +533,151 @@ public sealed class DiverSyncController
         av.HasVisualLayers = vis.Layers.Length > 0;
     }
 
+    private sealed class RemoteGadgetFx
+    {
+        public GameObject Root = null!;
+        public SpriteRenderer? Renderer;
+        public LineRenderer? Tether;
+        public bool IsDrone;
+        public Vector3 StartPos;
+        public float Elapsed;
+        public float Duration;
+    }
+
+    private readonly List<RemoteGadgetFx> _activeGadgetFx = new();
+
+    private void TickRemoteGadgetFx(float dt)
+    {
+        for (int i = _activeGadgetFx.Count - 1; i >= 0; i--)
+        {
+            var fx = _activeGadgetFx[i];
+            fx.Elapsed += dt;
+            if (fx.Root == null || fx.Elapsed >= fx.Duration)
+            {
+                if (fx.Root != null) UnityEngine.Object.Destroy(fx.Root);
+                _activeGadgetFx.RemoveAt(i);
+                continue;
+            }
+            float t = fx.Elapsed / fx.Duration;
+            if (fx.IsDrone)
+            {
+                var pos = fx.StartPos + Vector3.up * (t * 14f);
+                fx.Root.transform.position = pos;
+                if (fx.Tether != null)
+                {
+                    fx.Tether.SetPosition(0, pos + Vector3.down * 0.2f);
+                    fx.Tether.SetPosition(1, pos + Vector3.down * 1.15f);
+                }
+            }
+            else if (fx.Renderer != null)
+            {
+                float s = 0.45f + t * 2.4f;
+                fx.Root.transform.localScale = new Vector3(s, s, 1f);
+                var c = fx.Renderer.color;
+                c.a = Mathf.Clamp01(1f - t);
+                fx.Renderer.color = c;
+            }
+        }
+    }
+
+    private void SpawnRemoteGadgetVisual(DiverWeaponActionPacket wa)
+    {
+        try
+        {
+            bool isDrone = wa.ActionKind == 3;
+            var go = new GameObject(isDrone ? "CoopRemoteLiftDrone" : "CoopRemoteSubHelperFx");
+            var startPos = new Vector3(wa.OriginX, wa.OriginY, 0f);
+            go.transform.position = startPos;
+
+            var sr = go.AddComponent<SpriteRenderer>();
+            sr.sortingOrder = 320;
+            LineRenderer? tether = null;
+
+            if (isDrone)
+            {
+                sr.sprite = MakePixelDroneSprite();
+                tether = go.AddComponent<LineRenderer>();
+                tether.material = new Material(Shader.Find("Sprites/Default"));
+                tether.positionCount = 2;
+                tether.startWidth = 0.04f;
+                tether.endWidth = 0.04f;
+                tether.startColor = NativeCoopTheme.CyanHighlight;
+                tether.endColor = NativeCoopTheme.GoldTop;
+                tether.sortingOrder = 319;
+            }
+            else
+            {
+                sr.sprite = MakePixelPulseRingSprite();
+                sr.color = NativeCoopTheme.CyanHighlight;
+            }
+
+            _activeGadgetFx.Add(new RemoteGadgetFx
+            {
+                Root = go,
+                Renderer = sr,
+                Tether = tether,
+                IsDrone = isDrone,
+                StartPos = startPos,
+                Duration = isDrone ? 2.6f : 0.65f
+            });
+        }
+        catch { }
+    }
+
+    private static Sprite MakePixelDroneSprite()
+    {
+        var tex = new Texture2D(16, 12, TextureFormat.RGBA32, false) { filterMode = FilterMode.Point };
+        var body = new Color(0.95f, 0.78f, 0.22f, 1f);
+        var dark = new Color(0.10f, 0.22f, 0.32f, 1f);
+        var glow = new Color(0.36f, 0.90f, 1.00f, 1f);
+        for (int y = 0; y < 12; y++)
+            for (int x = 0; x < 16; x++)
+                tex.SetPixel(x, y, Color.clear);
+        for (int x = 3; x <= 12; x++)
+        {
+            tex.SetPixel(x, 4, dark);
+            tex.SetPixel(x, 5, body);
+            tex.SetPixel(x, 6, body);
+            tex.SetPixel(x, 7, dark);
+        }
+        for (int x = 1; x <= 5; x++) tex.SetPixel(x, 9, glow);
+        for (int x = 10; x <= 14; x++) tex.SetPixel(x, 9, glow);
+        tex.SetPixel(7, 5, glow); tex.SetPixel(8, 5, glow);
+        tex.Apply();
+        tex.hideFlags = HideFlags.HideAndDontSave;
+        var sp = Sprite.Create(tex, new Rect(0, 0, 16, 12), new Vector2(0.5f, 0.5f), 14f);
+        sp.hideFlags = HideFlags.HideAndDontSave;
+        return sp;
+    }
+
+    private static Sprite MakePixelPulseRingSprite()
+    {
+        const int sz = 24;
+        var tex = new Texture2D(sz, sz, TextureFormat.RGBA32, false) { filterMode = FilterMode.Point };
+        float c = (sz - 1) * 0.5f;
+        for (int y = 0; y < sz; y++)
+        {
+            for (int x = 0; x < sz; x++)
+            {
+                float d = Mathf.Sqrt((x - c) * (x - c) + (y - c) * (y - c));
+                bool ring = d >= 8.2f && d <= 10.6f;
+                tex.SetPixel(x, y, ring ? Color.white : Color.clear);
+            }
+        }
+        tex.Apply();
+        tex.hideFlags = HideFlags.HideAndDontSave;
+        var sp = Sprite.Create(tex, new Rect(0, 0, sz, sz), new Vector2(0.5f, 0.5f), 20f);
+        sp.hideFlags = HideFlags.HideAndDontSave;
+        return sp;
+    }
+
     private void ShowRemoteBulletTracer(PeerId peer, DiverWeaponActionPacket wa)
     {
+        if (wa.ActionKind == 2 || wa.ActionKind == 3)
+        {
+            SpawnRemoteGadgetVisual(wa);
+            return;
+        }
         if (wa.ActionKind != 0 || !_avatars.TryGetValue(peer, out var av) || av.BulletTracer == null) return;
         float z = av.Root != null ? av.Root.transform.position.z : 0f;
         var origin = new Vector3(wa.OriginX, wa.OriginY, z);
@@ -1325,5 +1469,28 @@ internal static class MeleeWeaponSwingSyncPatch
         var ctrl = DiverSyncController.Instance;
         if (ctrl == null || __instance == null) return;
         ctrl.NotifyLocalWeaponAction(1, 0, __instance.transform.position, __instance.transform.right, 0);
+    }
+}
+
+[HarmonyPatch(typeof(SubHelperHandler), nameof(SubHelperHandler.UseInstanceSubHelper))]
+internal static class SubHelperUseSyncPatch
+{
+    private static void Postfix(SubHelperHandler __instance, SubHelperSlotData slotData)
+    {
+        var ctrl = DiverSyncController.Instance;
+        if (ctrl == null || __instance == null) return;
+        int tid = slotData?.subHelper != null ? slotData.subHelper.TID : 0;
+        ctrl.NotifyLocalWeaponAction(2, tid, __instance.transform.position, __instance.transform.right, 0);
+    }
+}
+
+[HarmonyPatch(typeof(LiftDrone), nameof(LiftDrone.AppearLiftDrone))]
+internal static class LiftDroneAppearSyncPatch
+{
+    private static void Postfix(Transform target)
+    {
+        var ctrl = DiverSyncController.Instance;
+        if (ctrl == null || target == null) return;
+        ctrl.NotifyLocalWeaponAction(3, 0, target.position, Vector3.up, 0);
     }
 }

@@ -1071,9 +1071,11 @@ public sealed class LobbyMenuUI
                 bool onScreen = sp.z > 0f && sp.x >= 32f && sp.x <= Screen.width - 32f && sp.y >= 32f && sp.y <= Screen.height - 32f;
                 if (onScreen) continue;
 
+                float dist = Vector2.Distance(new Vector2(localPos.x, localPos.y), new Vector2(kv.Value.X, kv.Value.Y));
+                if (dist < 3.5f) continue;
+
                 var widget = GetOrCreateArrow(used++);
                 widget.Root.SetActive(true);
-                float dist = Vector2.Distance(new Vector2(localPos.x, localPos.y), new Vector2(kv.Value.X, kv.Value.Y));
                 string name = _runtime.Session.Peers.TryGetValue(kv.Key, out var pi) ? pi.Name : $"Peer#{kv.Key.Value}";
                 string dirArrow = sp.x < 32f
                     ? "<color=#FFDA52><<</color> "
@@ -1091,6 +1093,9 @@ public sealed class LobbyMenuUI
 
                 float refX = Mathf.Clamp(sp.x * scaleX, 125f, 1920f - 125f);
                 float refY = Mathf.Clamp(sp.y * scaleY, 90f, 1080f - 90f);
+                // Keep off-screen arrows clear of the top-left Party HUD card
+                if (refX < 440f && refY > 1080f - 230f)
+                    refX = 445f;
                 widget.Rect.anchoredPosition = new Vector2(refX, refY);
             }
         }

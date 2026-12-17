@@ -480,6 +480,29 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
                 int sushiCustomers = Singleton<SushiBarManager>.hasInstance
                     ? UnityEngine.Object.FindObjectsByType<SushiBar.Customer.SushiBarCustomer>(FindObjectsSortMode.None).Length
                     : 0;
+                int gold = -999;
+                string tutStep = "";
+                bool costumeOk = false;
+                try
+                {
+                    if (Singleton<DR.Save.SaveSystem>.hasInstance && Singleton<DR.Save.SaveSystem>.Instance.GameDataManager?.GameSave?.playerInfo != null)
+                    {
+                        var pi = Singleton<DR.Save.SaveSystem>.Instance.GameDataManager.GameSave.playerInfo;
+                        var rawGold = HarmonyLib.Traverse.Create(pi).Field("m_Gold").GetValue()?.ToString();
+                        if (int.TryParse(rawGold, out int parsedGold)) gold = parsedGold;
+                        tutStep = pi.tutorialStep.ToString();
+                    }
+                }
+                catch { }
+                try
+                {
+                    if (SingletonNoMono<CostumeManager>.hasInstance)
+                    {
+                        var st = SingletonNoMono<SceneContext>.hasInstance ? SingletonNoMono<SceneContext>.Instance.SceneType : SceneType.none;
+                        costumeOk = !string.IsNullOrEmpty(SingletonNoMono<CostumeManager>.Instance.GetSceneBasedCostumeType(st));
+                    }
+                }
+                catch { costumeOk = false; }
                 return (200,
                     $"{{\"scene\":\"{LiveTestBridge.EscapeJson(SceneManager.GetActiveScene().name)}\"," +
                     $"\"hasPlayer\":{(DiverSync.HasLocalPlayer ? "true" : "false")}," +
@@ -489,6 +512,10 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
                     $"\"isDowned\":{(DiverSync.IsLocalDowned ? "true" : "false")}," +
                     $"\"oxygen\":{oxy.ToString("F1", CultureInfo.InvariantCulture)}," +
                     $"\"maxOxygen\":{maxOxy.ToString("F1", CultureInfo.InvariantCulture)}," +
+                    $"\"gold\":{gold}," +
+                    $"\"tutorialStep\":\"{LiveTestBridge.EscapeJson(tutStep)}\"," +
+                    $"\"costumeOk\":{(costumeOk ? "true" : "false")}," +
+                    $"\"modalOpen\":{(_ui != null && _ui.IsVisible ? "true" : "false")}," +
                     $"\"x\":{lp.x.ToString("F3", CultureInfo.InvariantCulture)}," +
                     $"\"y\":{lp.y.ToString("F3", CultureInfo.InvariantCulture)}," +
                     $"\"z\":{lp.z.ToString("F3", CultureInfo.InvariantCulture)}," +

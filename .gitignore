@@ -7,3 +7,5 @@ artifacts/
 TestResults/
 *.log
 tests/CoopDivers.E2E/screenshots/
+
+tests/CoopDivers.E2E/screenshots_dual/
