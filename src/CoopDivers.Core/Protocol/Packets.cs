@@ -74,6 +74,7 @@ public static class PacketFraming
                 PacketType.DiverHarpoonEvent => DiverHarpoonEventPacket.Deserialize(ref r),
                 PacketType.DiverReviveEvent => DiverReviveEventPacket.Deserialize(ref r),
                 PacketType.DiverLootEvent => DiverLootEventPacket.Deserialize(ref r),
+                PacketType.DiverVisual => DiverVisualPacket.Deserialize(ref r),
                 PacketType.WorldInteractionRequest => WorldInteractionRequestPacket.Deserialize(ref r),
                 PacketType.WorldInteractionResult => WorldInteractionResultPacket.Deserialize(ref r),
                 PacketType.WorldObjectState => WorldObjectStatePacket.Deserialize(ref r),
@@ -713,6 +714,73 @@ public sealed class DiverLootEventPacket : INetPacket
         Count = r.ReadInt32(),
         Grade = r.ReadInt32()
     };
+}
+
+public struct DiverSpriteLayer
+{
+    public uint SpriteHash;
+    public float OffsetX;
+    public float OffsetY;
+    public float OffsetZ;
+    public float RotationDeg;
+    public float ScaleX;
+    public float ScaleY;
+    public bool FlipX;
+    public bool FlipY;
+    public int SortingLayerId;
+    public int SortingOrder;
+}
+
+public sealed class DiverVisualPacket : INetPacket
+{
+    public PacketType Type => PacketType.DiverVisual;
+    public ushort PeerId { get; set; }
+    public string SceneName { get; set; } = string.Empty;
+    public DiverSpriteLayer[] Layers { get; set; } = Array.Empty<DiverSpriteLayer>();
+
+    public void Serialize(NetWriter w)
+    {
+        w.WriteUInt16(PeerId);
+        w.WriteString(SceneName, 96);
+        var count = Math.Min(Layers.Length, 16);
+        w.WriteByte((byte)count);
+        for (int i = 0; i < count; i++)
+        {
+            var l = Layers[i];
+            w.WriteUInt32(l.SpriteHash);
+            w.WriteSingle(l.OffsetX); w.WriteSingle(l.OffsetY); w.WriteSingle(l.OffsetZ);
+            w.WriteSingle(l.RotationDeg);
+            w.WriteSingle(l.ScaleX); w.WriteSingle(l.ScaleY);
+            w.WriteBool(l.FlipX); w.WriteBool(l.FlipY);
+            w.WriteInt32(l.SortingLayerId);
+            w.WriteInt32(l.SortingOrder);
+        }
+    }
+
+    public static DiverVisualPacket Deserialize(ref NetReader r)
+    {
+        var p = new DiverVisualPacket
+        {
+            PeerId = r.ReadUInt16(),
+            SceneName = r.ReadString(96)
+        };
+        var count = Math.Min((int)r.ReadByte(), 16);
+        p.Layers = new DiverSpriteLayer[count];
+        for (int i = 0; i < count; i++)
+        {
+            p.Layers[i] = new DiverSpriteLayer
+            {
+                SpriteHash = r.ReadUInt32(),
+                OffsetX = r.ReadSingle(), OffsetY = r.ReadSingle(), OffsetZ = r.ReadSingle(),
+                RotationDeg = r.ReadSingle(),
+                ScaleX = r.ReadSingle(), ScaleY = r.ReadSingle(),
+                FlipX = r.ReadBool(), FlipY = r.ReadBool(),
+                SortingLayerId = r.ReadInt32(),
+                SortingOrder = r.ReadInt32()
+            };
+        }
+        return p;
+    }
 }
 
 // ===== 6. World Interactions, Fish & Bosses =====

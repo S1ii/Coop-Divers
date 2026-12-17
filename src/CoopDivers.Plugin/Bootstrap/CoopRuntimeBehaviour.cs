@@ -1,6 +1,8 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Text;
 using BepInEx.Logging;
 using CoopDivers.Core.Protocol;
@@ -138,6 +140,27 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
     private void OnPeerJoined(PeerInfo info)
     {
         _log.LogInfo($"[Coop] Player joined: {info.Name} ({info.PeerId})");
+        // Drop-in / Reconnect state sync
+        if (Session.Role == SessionRole.Host)
+        {
+            Session.SendTo(info.PeerId, new TimeScaleSyncPacket
+            {
+                Scale = TimePause.AuthoritativeTimeScale,
+                GlobalPaused = TimePause.GlobalPaused,
+                Reason = "DropInSync"
+            }, DeliveryChannel.ReliableOrdered);
+
+            if (SceneSync.Roadmap.OrderedLayers.Count > 0)
+            {
+                var list = new List<int>(SceneSync.Roadmap.OrderedLayers);
+                Session.SendTo(info.PeerId, new MapRoadmapPacket
+                {
+                    SceneEpoch = Session.SceneEpoch,
+                    LayerSceneTids = list.ToArray(),
+                    FishSpawnSeed = SceneSync.Roadmap.FishSpawnSeed
+                }, DeliveryChannel.ReliableOrdered);
+            }
+        }
     }
 
     private void OnPeerLeft(PeerId peer, string reason)
@@ -160,7 +183,7 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
             case SceneTransitionPacket or SceneLoadedPacket or MapRoadmapPacket or AdditiveLayersPacket:
                 SceneSync.HandlePacket(from, pkt);
                 break;
-            case DiverTransformPacket or DiverVitalsPacket or DiverWeaponActionPacket or DiverHarpoonEventPacket or DiverReviveEventPacket or DiverLootEventPacket:
+            case DiverTransformPacket or DiverVisualPacket or DiverVitalsPacket or DiverWeaponActionPacket or DiverHarpoonEventPacket or DiverReviveEventPacket or DiverLootEventPacket:
                 DiverSync.HandlePacket(from, pkt);
                 break;
             case WorldInteractionRequestPacket or WorldInteractionResultPacket or WorldObjectStatePacket:
@@ -282,6 +305,69 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
                 bool ok = SceneSync.TryLoadScene(targetScene);
                 return (200, $"{{\"requested\":\"{LiveTestBridge.EscapeJson(targetScene)}\",\"ok\":{(ok ? "true" : "false")}}}");
 
+            case "/ui":
+                if (q.TryGetValue("open", out var openStr))
+                    _ui.IsVisible = !string.Equals(openStr, "false", StringComparison.OrdinalIgnoreCase);
+                if (q.TryGetValue("tab", out var tabStr) && int.TryParse(tabStr, out int tabIdx))
+                    _ui.ActiveTab = tabIdx;
+                return (200, $"{{\"visible\":{(_ui.IsVisible ? "true" : "false")},\"tab\":{_ui.ActiveTab}}}");
+
+            case "/continue-game":
+                return HandleContinueFromTitle();
+
+            case "/go-dive":
+                return HandleEnterBlueHoleDive();
+
+            case "/go-sushibar":
+                return HandleEnterSushiBar();
+
+            case "/skip-cutscene":
+                return HandleSkipCutsceneOrEntry();
+
+            case "/player-info":
+                var lp = DiverSync.LastLocalPosition;
+                var layers = DiverSync.LastCapturedLocalLayers;
+                var lsb = new StringBuilder();
+                lsb.Append("[");
+                for (int i = 0; i < layers.Length; i++)
+                {
+                    if (i > 0) lsb.Append(',');
+                    var l = layers[i];
+                    lsb.Append("{\"h\":").Append(l.SpriteHash)
+                       .Append(",\"ox\":").Append(l.OffsetX.ToString("F3", CultureInfo.InvariantCulture))
+                       .Append(",\"oy\":").Append(l.OffsetY.ToString("F3", CultureInfo.InvariantCulture))
+                       .Append(",\"oz\":").Append(l.OffsetZ.ToString("F3", CultureInfo.InvariantCulture))
+                       .Append(",\"r\":").Append(l.RotationDeg.ToString("F2", CultureInfo.InvariantCulture))
+                       .Append(",\"sx\":").Append(l.ScaleX.ToString("F3", CultureInfo.InvariantCulture))
+                       .Append(",\"sy\":").Append(l.ScaleY.ToString("F3", CultureInfo.InvariantCulture))
+                       .Append(",\"fx\":").Append(l.FlipX ? "true" : "false")
+                       .Append(",\"fy\":").Append(l.FlipY ? "true" : "false")
+                       .Append(",\"sl\":").Append(l.SortingLayerId)
+                       .Append(",\"so\":").Append(l.SortingOrder).Append('}');
+                }
+                lsb.Append("]");
+                bool saveLoaded = Singleton<DR.Save.SaveSystem>.hasInstance && Singleton<DR.Save.SaveSystem>.Instance.IsLoadFinished;
+                return (200,
+                    $"{{\"scene\":\"{LiveTestBridge.EscapeJson(SceneManager.GetActiveScene().name)}\"," +
+                    $"\"hasPlayer\":{(DiverSync.HasLocalPlayer ? "true" : "false")}," +
+                    $"\"isSceneLoading\":{(SceneLoader.IsSceneLoading ? "true" : "false")}," +
+                    $"\"isSaveLoaded\":{(saveLoaded ? "true" : "false")}," +
+                    $"\"x\":{lp.x.ToString("F3", CultureInfo.InvariantCulture)}," +
+                    $"\"y\":{lp.y.ToString("F3", CultureInfo.InvariantCulture)}," +
+                    $"\"z\":{lp.z.ToString("F3", CultureInfo.InvariantCulture)}," +
+                    $"\"activeRemoteAvatars\":{DiverSync.ActiveRemoteAvatars}," +
+                    $"\"fishCount\":{FishSync.TrackedFishCount}," +
+                    $"\"bossCount\":{BossSync.TrackedBossCount}," +
+                    $"\"timeScale\":{Time.timeScale.ToString("F2", CultureInfo.InvariantCulture)}," +
+                    $"\"layers\":{lsb}}}");
+
+            case "/screenshot":
+                string shotPath = q.TryGetValue("path", out var sp) ? sp : string.Empty;
+                if (string.IsNullOrWhiteSpace(shotPath))
+                    return (400, "{\"error\":\"Missing path query parameter\"}");
+                StartCoroutine(CaptureScreenshotRoutine(shotPath));
+                return (200, $"{{\"capturing\":true,\"path\":\"{LiveTestBridge.EscapeJson(shotPath)}\"}}");
+
             case "/ready":
                 bool val = !q.TryGetValue("value", out var vs) || !string.Equals(vs, "false", StringComparison.OrdinalIgnoreCase);
                 Session.SetLocalReady(val);
@@ -298,6 +384,242 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
 
             default:
                 return (404, "{\"error\":\"Unknown endpoint\"}");
+        }
+    }
+
+    private (int Code, string Json) HandleContinueFromTitle()
+    {
+        try
+        {
+            if (SceneLoader.IsSceneLoading)
+                return (200, "{\"ok\":false,\"reason\":\"SceneLoader.IsSceneLoading\"}");
+
+            if (Singleton<GlobalSceneLoader>.hasInstance && Singleton<GlobalSceneLoader>.Instance.sceneLoader != null)
+            {
+                if (Singleton<MissionManager>.hasInstance)
+                    Singleton<MissionManager>.Instance.RefreshMissionsByZone(ZoneType.Bluehole, isSkipRefresh: false);
+                Singleton<GlobalSceneLoader>.Instance.sceneLoader.GoToLobbyEntry(SceneTransitionType.FadeOutIn, initLoading: true);
+                return (200, "{\"ok\":true,\"via\":\"GlobalSceneLoader.GoToLobbyEntry\"}");
+            }
+            var titleMgr = UnityEngine.Object.FindFirstObjectByType<DR.Title.TitleManager>();
+            if (titleMgr != null)
+            {
+                titleMgr.OnContinueGame();
+                return (200, "{\"ok\":true,\"via\":\"TitleManager.OnContinueGame\"}");
+            }
+            return (404, "{\"ok\":false,\"error\":\"Neither GlobalSceneLoader nor TitleManager found\"}");
+        }
+        catch (Exception ex)
+        {
+            return (500, $"{{\"ok\":false,\"error\":\"{LiveTestBridge.EscapeJson(ex.Message)}\"}}");
+        }
+    }
+
+    private (int Code, string Json) HandleEnterBlueHoleDive()
+    {
+        try
+        {
+            if (SingletonNoMono<DayManager>.hasInstance &&
+                SingletonNoMono<DayManager>.Instance.IsEvening &&
+                !SingletonNoMono<DayManager>.Instance.IsNightDivingCountAvailable())
+            {
+                SingletonNoMono<DayManager>.Instance.SetTimeState(DayTimeState.Morning);
+            }
+
+            var loader = Singleton<GlobalSceneLoader>.hasInstance
+                ? Singleton<GlobalSceneLoader>.Instance.sceneLoader
+                : UnityEngine.Object.FindFirstObjectByType<SceneLoader>();
+            if (loader == null) return (404, "{\"ok\":false,\"error\":\"SceneLoader not found\"}");
+
+            if (SingletonNoMono<SceneContext>.hasInstance)
+            {
+                var ctx = SingletonNoMono<SceneContext>.Instance;
+                ctx.Clear();
+                ctx.ClearAllCache();
+                ctx.CurrentSceneName = SceneLoader.k_SceneName_LobbyMain;
+
+                IEnumerator<int>? overrideList = null;
+                if (Singleton<LobbyManager>.hasInstance && Singleton<LobbyManager>.Instance.SceneOverrider != null)
+                    overrideList = Singleton<LobbyManager>.Instance.SceneOverrider.GetOverrideList();
+
+                if (overrideList != null)
+                {
+                    ctx.BuildMapLayerDataByCheat(overrideList);
+                }
+                else
+                {
+                    try
+                    {
+                        ctx.BuildMapLayerData();
+                    }
+                    catch (Exception buildEx)
+                    {
+                        _log.LogWarning($"[Bridge] BuildMapLayerData fallback ({buildEx.Message}); building chain via DataManager.");
+                        var tids = new List<int>();
+                        if (Singleton<DataManager>.hasInstance)
+                        {
+                            var cur = Singleton<DataManager>.Instance.GetScene(SceneLoader.k_SceneName_LobbyMain);
+                            var visited = new HashSet<int>();
+                            while (cur != null && cur.NextSceneIDList != null && cur.NextSceneIDList.Count > 0)
+                            {
+                                int nextId = 0;
+                                foreach (int cand in cur.NextSceneIDList)
+                                {
+                                    if (cand > 0 && !visited.Contains(cand))
+                                    {
+                                        var candScene = Singleton<DataManager>.Instance.GetScene(cand);
+                                        if (candScene != null && (candScene.SceneType == 4 || candScene.SceneType == 3))
+                                        {
+                                            nextId = cand;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (nextId <= 0) break;
+                                visited.Add(nextId);
+                                tids.Add(nextId);
+                                cur = Singleton<DataManager>.Instance.GetScene(nextId);
+                            }
+                        }
+                        if (tids.Count > 0)
+                            ctx.BuildMapLayerDataByCheat(tids.GetEnumerator());
+                    }
+                }
+
+                if (Singleton<ResourceManager>.hasInstance && ctx.GetSelectedMapLayerCached != null)
+                {
+                    foreach (var item in ctx.GetSelectedMapLayerCached)
+                    {
+                        if (item != null && !string.IsNullOrEmpty(item.SceneName))
+                            Singleton<ResourceManager>.Instance.LoadInGameAddressable(item.SceneName + "_Terrain");
+                    }
+                }
+            }
+
+            int firstSceneId = SingletonNoMono<SceneContext>.hasInstance
+                ? SingletonNoMono<SceneContext>.Instance.GetFirstSceneId()
+                : 0;
+            string sceneName = "DR_BlueHole_Depth01_A01";
+            if (firstSceneId > 0 && Singleton<DataManager>.hasInstance)
+            {
+                var scene = Singleton<DataManager>.Instance.GetScene(firstSceneId);
+                if (scene != null && !string.IsNullOrEmpty(scene.SceneName))
+                    sceneName = scene.SceneName;
+            }
+
+            loader.GoToLevelScene(sceneName, SceneTransitionType.IngameMove);
+            return (200, $"{{\"ok\":true,\"via\":\"SceneLoader.GoToLevelScene\",\"target\":\"{LiveTestBridge.EscapeJson(sceneName)}\"}}");
+        }
+        catch (Exception ex)
+        {
+            _log.LogError($"[Bridge] /go-dive exception: {ex}");
+            return (500, $"{{\"ok\":false,\"error\":\"{LiveTestBridge.EscapeJson(ex.ToString())}\"}}");
+        }
+    }
+
+    private (int Code, string Json) HandleEnterSushiBar()
+    {
+        try
+        {
+            var loader = Singleton<GlobalSceneLoader>.hasInstance
+                ? Singleton<GlobalSceneLoader>.Instance.sceneLoader
+                : UnityEngine.Object.FindFirstObjectByType<SceneLoader>();
+            if (loader == null) return (404, "{\"ok\":false,\"error\":\"SceneLoader not found\"}");
+            if (Singleton<InGameManager>.hasInstance)
+            {
+                // Unload Blue Hole additive layers cleanly via empty scene before entering Sushi Bar
+                SingletonNoMono<SceneContext>.Instance.PreviousSceneType = SceneType.none;
+                SingletonNoMono<SceneContext>.Instance.SceneType = SceneType.zone_sushi;
+                loader.ChangeSceneAsync("DR_SushiBar", SceneTransitionType.FadeOutIn, throughEmptyScene: true);
+            }
+            else
+            {
+                loader.GoToSushiBar(SceneTransitionType.FadeOutIn);
+            }
+            return (200, "{\"ok\":true,\"via\":\"SceneLoader.GoToSushiBar\"}");
+        }
+        catch (Exception ex)
+        {
+            _log.LogError($"[Bridge] /go-sushibar exception: {ex}");
+            return (500, $"{{\"ok\":false,\"error\":\"{LiveTestBridge.EscapeJson(ex.ToString())}\"}}");
+        }
+    }
+
+    private (int Code, string Json) HandleSkipCutsceneOrEntry()
+    {
+        try
+        {
+            if (Singleton<DialogueManager>.hasInstance)
+            {
+                try { Singleton<DialogueManager>.Instance.ForceFinishDialogue(showHUD: true); } catch { }
+                try { Singleton<DialogueManager>.Instance.OnSkip(); } catch { }
+            }
+            if (Singleton<ScenarioManager>.hasInstance)
+            {
+                try { Singleton<ScenarioManager>.Instance.ForceStopScenario(); } catch { }
+            }
+            var cur = SceneManager.GetActiveScene().name ?? string.Empty;
+            if (cur == SceneLoader.k_SceneName_Lobby)
+            {
+                var loader = UnityEngine.Object.FindFirstObjectByType<SceneLoader>();
+                loader?.GoToLobbyFromEntry();
+            }
+            return (200, $"{{\"ok\":true,\"scene\":\"{LiveTestBridge.EscapeJson(cur)}\"}}");
+        }
+        catch (Exception ex)
+        {
+            return (500, $"{{\"ok\":false,\"error\":\"{LiveTestBridge.EscapeJson(ex.Message)}\"}}");
+        }
+    }
+
+    private IEnumerator CaptureScreenshotRoutine(string outPath)
+    {
+        yield return new WaitForEndOfFrame();
+        Texture2D? tex = null;
+        try
+        {
+            var dir = Path.GetDirectoryName(outPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            tex = ScreenCapture.CaptureScreenshotAsTexture();
+            if (tex == null || tex.width < 16 || tex.height < 16)
+            {
+                // Fallback: render active cameras into an off-screen RenderTexture
+                var rt = new RenderTexture(960, 540, 24);
+                var prevRt = RenderTexture.active;
+                var cams = Camera.allCameras;
+                Array.Sort(cams, (a, b) => a.depth.CompareTo(b.depth));
+                foreach (var cam in cams)
+                {
+                    if (cam == null || !cam.enabled) continue;
+                    var prevTarget = cam.targetTexture;
+                    cam.targetTexture = rt;
+                    cam.Render();
+                    cam.targetTexture = prevTarget;
+                }
+                RenderTexture.active = rt;
+                tex = new Texture2D(rt.width, rt.height, TextureFormat.RGB24, false);
+                tex.ReadPixels(new Rect(0, 0, rt.width, rt.height), 0, 0);
+                tex.Apply();
+                RenderTexture.active = prevRt;
+                rt.Release();
+                UnityEngine.Object.Destroy(rt);
+            }
+
+            var png = ImageConversion.EncodeToPNG(tex);
+            var tmp = outPath + ".tmp";
+            File.WriteAllBytes(tmp, png);
+            if (File.Exists(outPath)) File.Delete(outPath);
+            File.Move(tmp, outPath);
+            _log.LogInfo($"[Screenshot] Saved {outPath} ({tex.width}x{tex.height}, {png.Length} bytes)");
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning($"[Screenshot] Failed saving {outPath}: {ex.Message}");
+        }
+        finally
+        {
+            if (tex != null) UnityEngine.Object.Destroy(tex);
         }
     }
 

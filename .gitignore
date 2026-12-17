@@ -6,3 +6,4 @@ artifacts/
 .vs/
 TestResults/
 *.log
+tests/CoopDivers.E2E/screenshots/

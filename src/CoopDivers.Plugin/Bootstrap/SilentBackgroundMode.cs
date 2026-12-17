@@ -74,7 +74,7 @@ internal static class SilentBackgroundMode
             || Array.Exists(args, a => string.Equals(a, "--coop-silent", StringComparison.OrdinalIgnoreCase));
 
         if (!IsActive) return;
-        try { Screen.SetResolution(640, 360, FullScreenMode.Windowed); } catch { }
+        try { Screen.SetResolution(1280, 720, FullScreenMode.Windowed); } catch { }
         EnforceEveryFrame();
     }
 

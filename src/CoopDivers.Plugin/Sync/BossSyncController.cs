@@ -165,6 +165,10 @@ public sealed class BossSyncController
             float hp = ReadHp(tb);
             float maxHp = ReadMaxHp(tb);
             var pos = tb.Component.transform.position;
+            int animHash = 0;
+            var anim = tb.Component.GetComponentInChildren<Animator>();
+            if (anim != null && anim.isActiveAndEnabled && anim.layerCount > 0)
+                animHash = anim.GetCurrentAnimatorStateInfo(0).shortNameHash;
             _session.BroadcastAll(new BossSnapshotPacket
             {
                 SceneEpoch = _session.SceneEpoch,
@@ -175,6 +179,7 @@ public sealed class BossSyncController
                 RotationDeg = tb.Component.transform.eulerAngles.z,
                 Hp = hp,
                 MaxHp = maxHp,
+                StateHash = animHash,
                 IsDead = hp <= 0f
             }, DeliveryChannel.Unreliable);
         }
@@ -197,6 +202,13 @@ public sealed class BossSyncController
             Damage = dmg,
             AttackType = (int)attack.attackType
         }, DeliveryChannel.ReliableOrdered);
+        return false;
+    }
+
+    public bool AllowClientClassicBossHpWrite()
+    {
+        if (_applyingRemote || _session == null || !_session.IsConnected || _session.Role == SessionRole.Host)
+            return true;
         return false;
     }
 
@@ -308,4 +320,18 @@ internal static class ClassicBossDamagePatch
 {
     private static bool Prefix(BossControllerBase __instance, AttackData attackData) =>
         BossSyncController.Instance?.AllowOrForwardDamage(__instance, attackData) ?? true;
+}
+
+[HarmonyPatch(typeof(BossControllerBase), nameof(BossControllerBase.OnDie))]
+internal static class ClassicBossDiePatch
+{
+    private static void Postfix(BossControllerBase __instance) =>
+        BossSyncController.Instance?.NotifyHostBossDied(__instance);
+}
+
+[HarmonyPatch(typeof(BossControllerBase), nameof(BossControllerBase.CurrentBossHP), MethodType.Setter)]
+internal static class ClassicBossHpGuardPatch
+{
+    private static bool Prefix() =>
+        BossSyncController.Instance?.AllowClientClassicBossHpWrite() ?? true;
 }

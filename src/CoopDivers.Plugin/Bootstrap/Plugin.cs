@@ -32,10 +32,15 @@ public sealed class Plugin : BaseUnityPlugin
             typeof(SceneContextUnloadablePatch),
             typeof(SceneContextBuildMapPatch),
             typeof(SceneLoaderChangeScenePatch),
-            typeof(SceneLoaderGoToLevelPatch));
+            typeof(SceneLoaderGoToLevelPatch),
+            typeof(LobbyDiveStartGuardPatch),
+            typeof(InGameGoToLobbySyncPatch));
         _patchRegistry.ApplyModule("Diver",
             typeof(GunWeaponFireSyncPatch),
-            typeof(HarpoonHookSyncPatch));
+            typeof(HarpoonHookSyncPatch),
+            typeof(HarpoonChangeStateSyncPatch),
+            typeof(HarpoonFinishRecallSyncPatch),
+            typeof(HarpoonResetSyncPatch));
         _patchRegistry.ApplyModule("World",
             typeof(PickupInteractSyncPatch),
             typeof(EscapePodSyncPatch),
@@ -43,9 +48,12 @@ public sealed class Plugin : BaseUnityPlugin
             typeof(PuzzleSaveSyncPatch));
         _patchRegistry.ApplyModule("Fish",
             typeof(FishAllocatorSeedPatch),
-            typeof(FishDamageSyncPatch));
+            typeof(FishDamageSyncPatch),
+            typeof(FishSetDeadForceSyncPatch));
         _patchRegistry.ApplyModule("Boss.Classic",
-            typeof(ClassicBossDamagePatch));
+            typeof(ClassicBossDamagePatch),
+            typeof(ClassicBossDiePatch),
+            typeof(ClassicBossHpGuardPatch));
         _patchRegistry.ApplyModule("SushiBar",
             typeof(SushiBarOpenedSyncPatch),
             typeof(SushiBarLastSpurtSyncPatch),
@@ -53,11 +61,14 @@ public sealed class Plugin : BaseUnityPlugin
             typeof(SushiOrderQueueAddPatch),
             typeof(SushiCustomerServedPatch),
             typeof(SushiCustomerServedDrinkPatch),
-            typeof(SushiTableCleanPatch));
+            typeof(SushiTableCleanPatch),
+            typeof(SushiTableTrashSyncPatch),
+            typeof(SushiCustomerOrderSyncPatch));
         _patchRegistry.ApplyModule("SaveAndEconomy",
             typeof(ClientSaveGameGuardPatch),
             typeof(ClientSaveAllGuardPatch),
             typeof(IngredientsAddSyncPatch),
+            typeof(IngredientsDecreaseSyncPatch),
             typeof(EconomyAddGoodsSyncPatch),
             typeof(LootBoxAddSyncPatch),
             typeof(LobbyPostRoutineMergePatch));
@@ -66,7 +77,10 @@ public sealed class Plugin : BaseUnityPlugin
             typeof(DialogueContinueSyncPatch),
             typeof(DialogueSkipSyncPatch),
             typeof(ScenarioDoneSequenceSyncPatch),
-            typeof(MissionAcceptSyncPatch));
+            typeof(MissionAcceptSyncPatch),
+            typeof(ClientTutorialGuardPatch),
+            typeof(ChoiceDialogueFirstSyncPatch),
+            typeof(ChoiceDialogueSecondSyncPatch));
 
         var hostObj = new GameObject("CoopDivers_Runtime");
         hostObj.hideFlags = HideFlags.HideAndDontSave;

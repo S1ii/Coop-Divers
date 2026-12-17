@@ -118,6 +118,7 @@ public sealed class FishSyncController
         var all = UnityEngine.Object.FindObjectsByType<FishAISystem>(FindObjectsSortMode.None);
         if (_session?.Role == SessionRole.Host)
         {
+            ActivateAllocatorsNearRemoteDivers();
             foreach (var f in all)
             {
                 if (f == null || !f.gameObject.activeInHierarchy) continue;
@@ -292,6 +293,56 @@ public sealed class FishSyncController
         }
     }
 
+    private void ActivateAllocatorsNearRemoteDivers()
+    {
+        var diverSync = DiverSyncController.Instance;
+        if (_session == null || diverSync == null || !Singleton<InGameManager>.hasInstance) return;
+        var allocators = Singleton<InGameManager>.Instance.FishAllocators;
+        if (allocators == null || allocators.Count == 0) return;
+
+        var activeScene = SceneManager.GetActiveScene().name ?? string.Empty;
+        foreach (var alloc in allocators)
+        {
+            if (alloc == null || !alloc.gameObject.activeInHierarchy) continue;
+            if (Traverse.Create(alloc).Property<bool>("IsInstanced").Value) continue;
+            float range = Math.Max(14f, alloc.spawnCheckDistance * 0.75f);
+            float rangeSq = range * range;
+            var center = alloc.transform.position;
+
+            foreach (var kv in diverSync.Ledger.Divers)
+            {
+                if (kv.Key == PeerId.Host || kv.Value.IsDead) continue;
+                if (!string.IsNullOrEmpty(kv.Value.SceneName) && kv.Value.SceneName != activeScene) continue;
+                float dx = kv.Value.X - center.x;
+                float dy = kv.Value.Y - center.y;
+                if (dx * dx + dy * dy <= rangeSq)
+                {
+                    try
+                    {
+                        SeedAllocatorDeterministically(alloc);
+                        alloc.StartCoroutine("InstanceCheckRoutine", true);
+                    }
+                    catch { }
+                    break;
+                }
+            }
+        }
+    }
+
+    public void NotifyHostFishDied(FishAISystem fish)
+    {
+        if (_applyingRemote || _session == null || _session.Role != SessionRole.Host || !_session.IsConnected || fish == null)
+            return;
+        uint id = GetOrRegisterFishId(fish);
+        _session.BroadcastAll(new FishLifecyclePacket
+        {
+            SceneEpoch = _session.SceneEpoch,
+            FishId = id,
+            EventKind = 0,
+            ActorPeerId = PeerId.Host.Value
+        }, DeliveryChannel.ReliableOrdered);
+    }
+
     private static float ReadFishHp(FishAISystem f, out float maxHp)
     {
         try
@@ -319,4 +370,11 @@ internal static class FishDamageSyncPatch
 {
     private static bool Prefix(FishAISystem __instance, int damage, AttackType attackType) =>
         FishSyncController.Instance?.AllowOrForwardFishDamage(__instance, damage, (int)attackType) ?? true;
+}
+
+[HarmonyPatch(typeof(FishAISystem), nameof(FishAISystem.SetDeadForce))]
+internal static class FishSetDeadForceSyncPatch
+{
+    private static void Postfix(FishAISystem __instance) =>
+        FishSyncController.Instance?.NotifyHostFishDied(__instance);
 }

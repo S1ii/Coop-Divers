@@ -78,6 +78,34 @@ public sealed class StorySyncController
         }, DeliveryChannel.ReliableOrdered);
     }
 
+    public bool AllowClientTutorialActivation()
+    {
+        // Isolate blocking tutorial popups on Clients so Clients never softlock during shared scenes
+        if (_session != null && _session.IsConnected && _session.Role == SessionRole.Client)
+            return false;
+        return true;
+    }
+
+    public bool AllowOrSyncDialogueChoice(int choiceIndex)
+    {
+        if (_applyingRemote || _session == null || !_session.IsConnected) return true;
+        if (_session.Role == SessionRole.Host)
+        {
+            _session.BroadcastAll(new DialogueChoicePacket
+            {
+                ChoiceIndex = choiceIndex,
+                IsAdvanceVote = false
+            }, DeliveryChannel.ReliableOrdered);
+            return true;
+        }
+        _session.SendTo(PeerId.Host, new DialogueChoicePacket
+        {
+            ChoiceIndex = choiceIndex,
+            IsAdvanceVote = false
+        }, DeliveryChannel.ReliableOrdered);
+        return false;
+    }
+
     public bool AllowScenarioDoneSequence()
     {
         if (_applyingRemote || _session == null || !_session.IsConnected) return true;
@@ -139,6 +167,20 @@ public sealed class StorySyncController
             case DialogueChoicePacket vote when _session.Role == SessionRole.Host && vote.IsAdvanceVote:
                 _log.LogDebug($"[StorySync] Received dialogue advance vote from {from}");
                 break;
+
+            case DialogueChoicePacket choice when _session.Role == SessionRole.Client && !choice.IsAdvanceVote:
+                var panel = UnityEngine.Object.FindFirstObjectByType<ChoiceDialoguePanel>();
+                if (panel != null)
+                {
+                    _applyingRemote = true;
+                    try
+                    {
+                        if (choice.ChoiceIndex == 0) panel.ExcuteFirstDialogue();
+                        else panel.ExcuteSecondDialogue();
+                    }
+                    finally { _applyingRemote = false; }
+                }
+                break;
         }
     }
 }
@@ -176,4 +218,25 @@ internal static class MissionAcceptSyncPatch
 {
     private static void Postfix(int missionID) =>
         StorySyncController.Instance?.NotifyMissionAccepted(missionID);
+}
+
+[HarmonyPatch(typeof(TutorialManager), nameof(TutorialManager.ActivateTutorial))]
+internal static class ClientTutorialGuardPatch
+{
+    private static bool Prefix() =>
+        StorySyncController.Instance?.AllowClientTutorialActivation() ?? true;
+}
+
+[HarmonyPatch(typeof(ChoiceDialoguePanel), nameof(ChoiceDialoguePanel.ExcuteFirstDialogue))]
+internal static class ChoiceDialogueFirstSyncPatch
+{
+    private static bool Prefix() =>
+        StorySyncController.Instance?.AllowOrSyncDialogueChoice(0) ?? true;
+}
+
+[HarmonyPatch(typeof(ChoiceDialoguePanel), nameof(ChoiceDialoguePanel.ExcuteSecondDialogue))]
+internal static class ChoiceDialogueSecondSyncPatch
+{
+    private static bool Prefix() =>
+        StorySyncController.Instance?.AllowOrSyncDialogueChoice(1) ?? true;
 }

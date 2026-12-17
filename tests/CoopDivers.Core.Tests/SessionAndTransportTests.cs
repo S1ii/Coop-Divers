@@ -146,4 +146,76 @@ public sealed class SessionAndTransportTests
         Assert.Equal(42.5f, receivedByC2!.X);
         Assert.Equal(-18.25f, receivedByC2.Y);
     }
+
+    [Fact]
+    public void RealUdpMultiPeerTransport_ChunkedSaveBundleTransfer_VerifiesSha256()
+    {
+        using var hostTr = new UdpMultiPeerTransport();
+        using var c1Tr = new UdpMultiPeerTransport();
+        using var host = new CoopSession(hostTr);
+        using var c1 = new CoopSession(c1Tr);
+
+        host.StartHost(0, "SaveHost");
+        c1.StartClient("127.0.0.1", hostTr.BoundPort, "SaveClient");
+
+        var t0 = DateTime.UtcNow;
+        while ((DateTime.UtcNow - t0).TotalSeconds < 3.0 && (!c1.IsConnected || host.Peers.Count < 2))
+        {
+            double now = (DateTime.UtcNow - t0).TotalSeconds;
+            host.Update(now); c1.Update(now);
+            Thread.Sleep(10);
+        }
+        Assert.True(c1.IsConnected);
+
+        string bigGameJson = "{\"day\":14,\"gold\":12500,\"blob\":\"" + new string('X', 36000) + "\"}";
+        var packed = CoopDivers.Core.World.SaveBundleCodec.Pack(bigGameJson, "{\"player\":1}", "{\"photos\":[]}");
+        var chunks = CoopDivers.Core.World.SaveBundleCodec.SplitIntoChunks(1, packed);
+        Assert.True(chunks.Count >= 2);
+
+        var assembler = new CoopDivers.Core.World.SaveTransferAssembler();
+        byte[]? assembled = null;
+        c1.PacketReceived += (_, pkt) =>
+        {
+            if (pkt is SaveChunkPacket sc && assembler.AddChunk(sc, out var buf))
+                assembled = buf;
+        };
+
+        foreach (var ch in chunks)
+            host.SendTo(c1.LocalPeerId, ch, DeliveryChannel.ReliableOrdered);
+
+        var tx = DateTime.UtcNow;
+        while ((DateTime.UtcNow - tx).TotalSeconds < 4.0 && assembled == null)
+        {
+            double now = (DateTime.UtcNow - t0).TotalSeconds;
+            host.Update(now); c1.Update(now);
+            Thread.Sleep(10);
+        }
+
+        Assert.NotNull(assembled);
+        Assert.True(CoopDivers.Core.World.SaveBundleCodec.TryUnpack(assembled!, out var g, out var p, out var ph, out var err), err);
+        Assert.Equal(bigGameJson, g);
+        Assert.Equal("{\"player\":1}", p);
+        Assert.Equal("{\"photos\":[]}", ph);
+    }
+
+    [Fact]
+    public void SimulatedSession_PeerDisconnect_CleansUpRosterAndNotifiesHost()
+    {
+        var net = new SimulatedNetwork(seed: 7);
+        using var host = new CoopSession(net.CreateTransport());
+        using var c1 = new CoopSession(net.CreateTransport());
+
+        PeerId leftPeer = PeerId.None;
+        host.PeerLeft += (pid, _) => leftPeer = pid;
+
+        host.StartHost(0, "Host");
+        c1.StartClient("sim", 0, "Leaver");
+        PumpAll(1.5, host, c1);
+        Assert.Equal(2, host.Peers.Count);
+
+        c1.Stop("User quit");
+        PumpAll(3.0, host);
+        Assert.Single(host.Peers);
+        Assert.True(leftPeer.IsValid);
+    }
 }

@@ -46,6 +46,9 @@ public sealed class HubAndSaveSyncController
 
     public bool AllowLocalDiskSave()
     {
+        // Never overwrite user's real disk saves during automated E2E runs!
+        if (Bootstrap.SilentBackgroundMode.IsActive)
+            return false;
         // Clients NEVER overwrite their local single-player save files while playing on a Host's campaign!
         if (_session != null && _session.IsConnected && _session.Role == SessionRole.Client)
             return false;
@@ -59,7 +62,18 @@ public sealed class HubAndSaveSyncController
         {
             if (!Singleton<DR.Save.SaveSystem>.hasInstance) return;
             var saveSys = Singleton<DR.Save.SaveSystem>.Instance;
-            string gameJson = saveSys.GameDataManager?.GetDataStringFromFile(0, SaveSlotType.Auto) ?? "{}";
+            string gameJson = saveSys.GameDataManager?.GetDataStringFromFile(0, SaveSlotType.Auto) ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(gameJson) && saveSys.GameDataManager?.GameSave != null)
+            {
+                try
+                {
+                    var jc = Type.GetType("Newtonsoft.Json.JsonConvert, Newtonsoft.Json");
+                    var ser = jc?.GetMethod("SerializeObject", new[] { typeof(object) });
+                    gameJson = ser?.Invoke(null, new object[] { saveSys.GameDataManager.GameSave }) as string ?? "{}";
+                }
+                catch { gameJson = "{}"; }
+            }
+            if (string.IsNullOrWhiteSpace(gameJson)) gameJson = "{}";
             string playerJson = saveSys.PlayerDataManager?.GetDataStringFromFile(0, SaveSlotType.Auto) ?? "{}";
             string photoJson = saveSys.PhotoDataManager?.GetDataStringFromFile(0, SaveSlotType.Auto) ?? "{}";
 
@@ -289,6 +303,13 @@ internal static class IngredientsAddSyncPatch
 {
     private static void Postfix(int ingredientsID, int count, Place place) =>
         HubAndSaveSyncController.Instance?.OnLocalIngredientsAdded(ingredientsID, count, place);
+}
+
+[HarmonyPatch(typeof(IngredientsStorage), nameof(IngredientsStorage.Decrease), new[] { typeof(int), typeof(Place), typeof(int), typeof(bool) })]
+internal static class IngredientsDecreaseSyncPatch
+{
+    private static void Postfix(int ingredientsID, Place place, int count) =>
+        HubAndSaveSyncController.Instance?.OnLocalIngredientsAdded(ingredientsID, -count, place);
 }
 
 [HarmonyPatch(typeof(CommonDefine), nameof(CommonDefine.AddPlayerGoods))]

@@ -11,7 +11,7 @@
 param(
     [string]$GameDir = "d:\SteamLibrary\steamapps\common\Dave the Diver",
     [int]$BridgePort = 19801,
-    [int]$BootTimeoutSec = 45
+    [int]$BootTimeoutSec = 90
 )
 
 $ErrorActionPreference = "Stop"
@@ -92,14 +92,23 @@ try {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $e2eCfgPath) | Out-Null
     Set-Content -Path $e2eCfgPath -Value "silent=1`nport=$BridgePort" -Encoding ASCII
 
-    # Launch with ZERO CLI arguments so Steam NEVER shows the "Launch with custom parameters" confirmation dialog!
+    $logFile = Join-Path $GameDir "BepInEx\LogOutput.log"
+    if (Test-Path $logFile) { Remove-Item $logFile -Force -ErrorAction SilentlyContinue }
+
+    # Launch via official Steam URI with ZERO custom parameters so Steam NEVER shows
+    # the "Launch with custom parameters" confirmation dialog!
     # All E2E configuration (silent=1, port=...) is read directly from BepInEx/config/CoopDivers.e2e.cfg.
-    Start-Process -FilePath (Join-Path $GameDir "DaveTheDiver.exe") `
-        -WorkingDirectory $GameDir | Out-Null
+    Start-Process "steam://rungameid/1868140" | Out-Null
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $ready = $false
+    $retriedLaunch = $false
     while ($sw.Elapsed.TotalSeconds -lt $BootTimeoutSec) {
+        if (-not $retriedLaunch -and $sw.Elapsed.TotalSeconds -gt 30 -and -not (Get-Process -Name "DaveTheDiver" -ErrorAction SilentlyContinue)) {
+            $retriedLaunch = $true
+            Write-Host "Steam still settling; re-triggering steam://rungameid/1868140..." -ForegroundColor Yellow
+            Start-Process "steam://rungameid/1868140" | Out-Null
+        }
         [SilentWindowHider]::HideProcessWindows("DaveTheDiver")
         try {
             $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$BridgePort/health" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
@@ -119,16 +128,22 @@ try {
         throw "LiveTestBridge did not respond within ${BootTimeoutSec}s!"
     }
 
-    Write-Host "=== [4/5] Running Live Game E2E tests ===" -ForegroundColor Cyan
+    Write-Host "=== [4/5] Running Live Game E2E tests (with HD screenshots) ===" -ForegroundColor Cyan
+    $shotsDir = Join-Path $repoRoot "tests\CoopDivers.E2E\screenshots"
+    New-Item -ItemType Directory -Force -Path $shotsDir | Out-Null
     $env:COOP_E2E_LIVE_PORT = "$BridgePort"
+    $env:COOP_E2E_SHOTS_DIR = "$shotsDir"
     dotnet test "$repoRoot\tests\CoopDivers.E2E\CoopDivers.E2E.Tests.csproj" --no-build -v normal
     $e2eExit = $LASTEXITCODE
+    Write-Host "=== Captured Screenshots ===" -ForegroundColor Cyan
+    Get-ChildItem $shotsDir -Filter "*.png" -ErrorAction SilentlyContinue | Select-Object Name, Length | Format-Table -AutoSize
     if ($e2eExit -ne 0) { throw "Live E2E tests failed with exit code $e2eExit!" }
 
     Write-Host "=== [5/5] ALL UNIT + LIVE GAME E2E TESTS PASSED! ===" -ForegroundColor Green
 }
 finally {
     Remove-Item Env:COOP_E2E_LIVE_PORT -ErrorAction SilentlyContinue
+    Remove-Item Env:COOP_E2E_SHOTS_DIR -ErrorAction SilentlyContinue
     try { Invoke-WebRequest -Uri "http://127.0.0.1:$BridgePort/quit" -UseBasicParsing -TimeoutSec 2 | Out-Null } catch { }
     Start-Sleep -Milliseconds 600
     Stop-Process -Name "DaveTheDiver" -Force -ErrorAction SilentlyContinue

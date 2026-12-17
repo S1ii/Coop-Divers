@@ -36,6 +36,7 @@ public enum PacketType : byte
     DiverHarpoonEvent = 0x43,
     DiverReviveEvent = 0x44,
     DiverLootEvent = 0x45,
+    DiverVisual = 0x46,
 
     // 0x50 - 0x5F: World Objects, Interactions, Fish & Bosses
     WorldInteractionRequest = 0x50,

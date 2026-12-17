@@ -248,17 +248,67 @@ public sealed class SceneSyncController
         }
     }
 
+    public bool AllowDiveStart()
+    {
+        if (_applyingRemoteTransition || _session == null || !_session.IsConnected)
+            return true;
+        if (_session.Role == SessionRole.Host)
+            return true;
+
+        // Clients mark themselves Ready and notify the Host instead of launching a desynced solo dive
+        _session.SetLocalReady(true);
+        _session.SendChat("Ready to dive! Waiting for Host to start the dive.");
+        return false;
+    }
+
+    public void OnHostReturnToLobby()
+    {
+        if (_applyingRemoteTransition || _session == null || !_session.IsConnected || _session.Role != SessionRole.Host)
+            return;
+        OnHostInitiatedSceneChange(SceneLoader.k_SceneName_LobbyMain, SceneTransitionType.FadeOutIn);
+    }
+
     private void ApplyClientSceneTransition(SceneTransitionPacket tr)
     {
         if (string.IsNullOrEmpty(tr.SceneName) || tr.SceneName == ActiveSceneName)
             return;
         try
         {
-            var loader = UnityEngine.Object.FindFirstObjectByType<SceneLoader>();
+            var loader = Singleton<GlobalSceneLoader>.hasInstance
+                ? Singleton<GlobalSceneLoader>.Instance.sceneLoader
+                : UnityEngine.Object.FindFirstObjectByType<SceneLoader>();
             if (loader == null) return;
             _applyingRemoteTransition = true;
             UnityEngine.Random.InitState(tr.RandomSeed);
-            loader.ChangeSceneAsync(tr.SceneName, (SceneTransitionType)tr.TransitionType);
+
+            bool isBlueHoleLevel = !tr.SceneName.StartsWith("DR_", StringComparison.OrdinalIgnoreCase);
+            if (isBlueHoleLevel)
+            {
+                if (SingletonNoMono<SceneContext>.hasInstance && Roadmap.OrderedLayers.Count > 0)
+                {
+                    var ctx = SingletonNoMono<SceneContext>.Instance;
+                    ctx.Clear();
+                    ctx.ClearAllCache();
+                    OnClientBeforeBuildMapLayerData(ctx);
+                    if (Singleton<ResourceManager>.hasInstance && ctx.GetSelectedMapLayerCached != null)
+                    {
+                        foreach (var item in ctx.GetSelectedMapLayerCached)
+                            if (item != null && !string.IsNullOrEmpty(item.SceneName))
+                                Singleton<ResourceManager>.Instance.LoadInGameAddressable(item.SceneName + "_Terrain");
+                    }
+                }
+                loader.GoToLevelScene(tr.SceneName, (SceneTransitionType)tr.TransitionType);
+            }
+            else if (tr.SceneName == SceneLoader.k_SceneName_SushiBar && Singleton<InGameManager>.hasInstance)
+            {
+                SingletonNoMono<SceneContext>.Instance.PreviousSceneType = SceneType.none;
+                SingletonNoMono<SceneContext>.Instance.SceneType = SceneType.zone_sushi;
+                loader.ChangeSceneAsync(tr.SceneName, (SceneTransitionType)tr.TransitionType, throughEmptyScene: true);
+            }
+            else
+            {
+                loader.ChangeSceneAsync(tr.SceneName, (SceneTransitionType)tr.TransitionType);
+            }
             _log.LogInfo($"[SceneSync] Client transitioning to {tr.SceneName} (epoch={tr.SceneEpoch})");
         }
         catch (Exception ex)
@@ -312,4 +362,18 @@ internal static class SceneLoaderGoToLevelPatch
 {
     private static void Prefix(string sceneName, SceneTransitionType transtionType) =>
         SceneSyncController.Instance?.OnHostInitiatedSceneChange(sceneName, transtionType);
+}
+
+[HarmonyPatch(typeof(LobbyStartGamePanelUI), "StartGame")]
+internal static class LobbyDiveStartGuardPatch
+{
+    private static bool Prefix() =>
+        SceneSyncController.Instance?.AllowDiveStart() ?? true;
+}
+
+[HarmonyPatch(typeof(InGameManager), nameof(InGameManager.GoToLobby))]
+internal static class InGameGoToLobbySyncPatch
+{
+    private static void Prefix() =>
+        SceneSyncController.Instance?.OnHostReturnToLobby();
 }

@@ -50,6 +50,12 @@ public sealed class SushiBarSyncController
         if (now - _lastStateBroadcast >= 0.25)
         {
             _lastStateBroadcast = now;
+            try
+            {
+                if (SushiBarContext.Operation != null)
+                    Ledger.WasabiAmount = SushiBarContext.Operation.NowWasabiCount(SushiBar.Place.Main);
+            }
+            catch { }
             BroadcastHostSeats();
         }
     }
@@ -143,6 +149,27 @@ public sealed class SushiBarSyncController
         return false;
     }
 
+    public void OnTableTrashChanged(SushiBarTable table, bool enable)
+    {
+        if (_applyingRemote || _session == null || !_session.IsConnected || _session.Role != SessionRole.Host || table == null)
+            return;
+        int seatId = table.GetInstanceID() & 0xFFFF;
+        _session.BroadcastAll(new SushiActionResultPacket
+        {
+            ActorPeerId = PeerId.Host.Value,
+            ActionKind = enable ? (byte)6 : (byte)4,
+            SeatNumber = seatId,
+            Approved = true
+        }, DeliveryChannel.ReliableOrdered);
+    }
+
+    public void OnCustomerOrdered(SushiBarCustomer customer, int recipeId)
+    {
+        if (_applyingRemote || _session == null || !_session.IsConnected || _session.Role != SessionRole.Host || customer == null)
+            return;
+        Ledger.UpsertSeat(customer.SeatNumber, customer.Entity != null ? customer.Entity.TID : 0, recipeId, customer.IsDrinkOrderWaiting, false);
+    }
+
     public bool OnTableCleaned(SushiBarTable table)
     {
         if (_applyingRemote || _session == null || !_session.IsConnected || table == null)
@@ -198,12 +225,34 @@ public sealed class SushiBarSyncController
 
                 if (ok && (req.ActionKind == 1 || req.ActionKind == 3))
                     ApplyServeForSeat(req.SeatNumber, isDrink: req.ActionKind == 3);
+                else if (ok && req.ActionKind == 4)
+                    ApplyTableState(req.SeatNumber, trashEnable: false);
                 break;
 
             case SushiActionResultPacket res when _session.Role == SessionRole.Client:
                 if (res.Approved && (res.ActionKind == 1 || res.ActionKind == 3))
                     ApplyServeForSeat(res.SeatNumber, isDrink: res.ActionKind == 3);
+                else if (res.Approved && (res.ActionKind == 4 || res.ActionKind == 6))
+                    ApplyTableState(res.SeatNumber, trashEnable: res.ActionKind == 6);
                 break;
+        }
+    }
+
+    private void ApplyTableState(int seatId, bool trashEnable)
+    {
+        foreach (var table in UnityEngine.Object.FindObjectsByType<SushiBarTable>(FindObjectsSortMode.None))
+        {
+            if (table != null && (table.GetInstanceID() & 0xFFFF) == seatId)
+            {
+                _applyingRemote = true;
+                try
+                {
+                    if (trashEnable) table.SetTrash(true);
+                    else table.Clean();
+                }
+                finally { _applyingRemote = false; }
+                break;
+            }
         }
     }
 
@@ -271,4 +320,18 @@ internal static class SushiTableCleanPatch
 {
     private static bool Prefix(SushiBarTable __instance) =>
         SushiBarSyncController.Instance?.OnTableCleaned(__instance) ?? true;
+}
+
+[HarmonyPatch(typeof(SushiBarTable), nameof(SushiBarTable.SetTrash))]
+internal static class SushiTableTrashSyncPatch
+{
+    private static void Postfix(SushiBarTable __instance, bool enable) =>
+        SushiBarSyncController.Instance?.OnTableTrashChanged(__instance, enable);
+}
+
+[HarmonyPatch(typeof(SushiBarCustomer), nameof(SushiBarCustomer.OnEventOrderSucceed))]
+internal static class SushiCustomerOrderSyncPatch
+{
+    private static void Postfix(SushiBarCustomer __instance, int recipeID) =>
+        SushiBarSyncController.Instance?.OnCustomerOrdered(__instance, recipeID);
 }
