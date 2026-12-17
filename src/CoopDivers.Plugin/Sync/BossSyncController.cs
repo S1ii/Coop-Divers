@@ -37,6 +37,7 @@ public sealed class BossSyncController
         public float TargetRot;
         public Animator? Animator;
         public int LastSyncedStateHash;
+        public bool ClientAiDisabled;
     }
 
     private readonly ManualLogSource _log;
@@ -113,8 +114,18 @@ public sealed class BossSyncController
             foreach (var tb in _bosses.Values)
             {
                 if (tb.Component == null) continue;
-                tb.Component.transform.position = Vector3.Lerp(tb.Component.transform.position, tb.TargetPos, Mathf.Clamp01(dt * 12f));
-                tb.Component.transform.rotation = Quaternion.Slerp(tb.Component.transform.rotation, Quaternion.Euler(0f, 0f, tb.TargetRot), Mathf.Clamp01(dt * 12f));
+                if (!tb.ClientAiDisabled)
+                {
+                    tb.ClientAiDisabled = true;
+                    try
+                    {
+                        var bt = tb.Component.GetComponent<BehaviorDesigner.Runtime.BehaviorTree>();
+                        if (bt != null) bt.DisableBehavior();
+                    }
+                    catch { }
+                }
+                tb.Component.transform.position = Vector3.Lerp(tb.Component.transform.position, tb.TargetPos, Mathf.Clamp01(dt * 14f));
+                tb.Component.transform.rotation = Quaternion.Slerp(tb.Component.transform.rotation, Quaternion.Euler(0f, 0f, tb.TargetRot), Mathf.Clamp01(dt * 14f));
             }
         }
     }
@@ -244,8 +255,24 @@ public sealed class BossSyncController
                     {
                         float cur = ReadHp(hb);
                         float next = Mathf.Max(0f, cur - dmg.Damage);
-                        WriteHp(hb, next, ReadMaxHp(hb));
-                        if (next <= 0f) hb.OnDieMethod?.Invoke(hb.Component, null);
+                        if (hb.OnTakeDamageMethod != null)
+                        {
+                            try
+                            {
+                                var atk = new AttackData { damage = Mathf.Max(1, Mathf.RoundToInt(dmg.Damage)), attackType = (AttackType)dmg.AttackType };
+                                hb.OnTakeDamageMethod.Invoke(hb.Component, new object[] { atk, default(DefenseData) });
+                            }
+                            catch
+                            {
+                                WriteHp(hb, next, ReadMaxHp(hb));
+                                if (next <= 0f) hb.OnDieMethod?.Invoke(hb.Component, null);
+                            }
+                        }
+                        else
+                        {
+                            WriteHp(hb, next, ReadMaxHp(hb));
+                            if (next <= 0f) hb.OnDieMethod?.Invoke(hb.Component, null);
+                        }
                     }
                     finally { _applyingRemote = false; }
                 }

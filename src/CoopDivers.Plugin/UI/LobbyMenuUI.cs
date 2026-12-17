@@ -76,7 +76,11 @@ public sealed class LobbyMenuUI
     private TextMeshProUGUI _rosterHeaderText = null!;
     private TextMeshProUGUI _rosterBodyText = null!;
     private GameObject _hostControlsRoot = null!;
+    private GameObject _hostTitleLaunchRow = null!;
+    private Button _btnTitleContinue = null!;
+    private GameObject _hostInGameRow = null!;
     private GameObject _clientControlsRoot = null!;
+    private TextMeshProUGUI _clientWaitHint = null!;
     private TextMeshProUGUI _pauseBtnText = null!;
     private TextMeshProUGUI _bossScaleText = null!;
     private TextMeshProUGUI _readyBtnText = null!;
@@ -119,10 +123,26 @@ public sealed class LobbyMenuUI
         get => _isVisible;
         set
         {
+            if (_isVisible == value && _modalRoot != null && _modalRoot.activeSelf == value)
+                return;
             _isVisible = value;
             if (_modalRoot != null) _modalRoot.SetActive(value);
+            SetTitleInputBlocked(value);
             if (value) RefreshModalNow();
         }
+    }
+
+    private void SetTitleInputBlocked(bool blocked)
+    {
+        try
+        {
+            var tm = UnityEngine.Object.FindFirstObjectByType<TitleManager>();
+            if (tm == null) return;
+            var handler = HarmonyLib.AccessTools.Field(typeof(TitleManager), "handler")?.GetValue(tm);
+            if (handler != null)
+                HarmonyLib.AccessTools.Method(handler.GetType(), "SetEnable")?.Invoke(handler, new object[] { !blocked });
+        }
+        catch { }
     }
 
     public int ActiveTab
@@ -656,7 +676,27 @@ public sealed class LobbyMenuUI
         _hostControlsRoot.transform.SetParent(_onlineSection.transform, false);
         PlaceTopBox(_hostControlsRoot.GetComponent<RectTransform>(), 254f, 94f);
 
+        // Title-screen direct game launch bar (Continue / New Game / Load Save right from Co-op Lobby!)
+        var titleLaunchRow = MakeRow(_hostControlsRoot.transform, "HostTitleLaunchRow", 0f, 44f);
+        _hostTitleLaunchRow = titleLaunchRow.gameObject;
+        _btnTitleContinue = NativeCoopTheme.CreatePixelButton(titleLaunchRow, "BtnCoopContinue",
+            NativeCoopTheme.L("Продолжить", "Continue"), 18f,
+            () => _runtime.StartCoopContinue(), NativeCoopTheme.ButtonActiveSprite);
+        PlaceH(_btnTitleContinue.GetComponent<RectTransform>(), 0f, 0.36f);
+
+        var btnTitleNew = NativeCoopTheme.CreatePixelButton(titleLaunchRow, "BtnCoopNewGame",
+            NativeCoopTheme.L("Новая игра", "New Game"), 18f,
+            () => _runtime.StartCoopNewGame(), NativeCoopTheme.ButtonNormalSprite);
+        PlaceH(btnTitleNew.GetComponent<RectTransform>(), 0.38f, 0.68f);
+
+        var btnTitleLoad = NativeCoopTheme.CreatePixelButton(titleLaunchRow, "BtnCoopLoad",
+            NativeCoopTheme.L("Загрузить", "Load"), 18f,
+            () => _runtime.OpenCoopLoadSave(), NativeCoopTheme.ButtonNormalSprite);
+        PlaceH(btnTitleLoad.GetComponent<RectTransform>(), 0.70f, 1f);
+
+        // In-game Host controls (shown once inside Boat / Blue Hole / SushiBar / Farm)
         var hRow1 = MakeRow(_hostControlsRoot.transform, "HostRow1", 0f, 42f);
+        _hostInGameRow = hRow1.gameObject;
         var btnSyncSave = NativeCoopTheme.CreatePixelButton(hRow1, "BtnSyncSave", NativeCoopTheme.L("Синхр. сейв клиентам", "Sync Save to Clients"), 18f,
             () => _runtime.SyncHostSaveToAllClients());
         PlaceH(btnSyncSave.GetComponent<RectTransform>(), 0f, 0.49f);
@@ -666,7 +706,7 @@ public sealed class LobbyMenuUI
         PlaceH(btnPause.GetComponent<RectTransform>(), 0.51f, 1f);
         _pauseBtnText = btnPause.GetComponentInChildren<TextMeshProUGUI>();
 
-        var hRow2 = MakeRow(_hostControlsRoot.transform, "HostRow2", 50f, 40f);
+        var hRow2 = MakeRow(_hostControlsRoot.transform, "HostRow2", 52f, 40f);
         _bossScaleText = NativeCoopTheme.CreateText(hRow2, "BossScaleLbl", "", 18f, NativeCoopTheme.TextPrimary, TextAlignmentOptions.MidlineLeft);
         PlaceH(_bossScaleText.rectTransform, 0f, 0.72f);
         var btnScale = NativeCoopTheme.CreatePixelButton(hRow2, "BtnBossScale", NativeCoopTheme.L("Изменить", "Cycle"), 17f, () =>
@@ -685,14 +725,20 @@ public sealed class LobbyMenuUI
         // Client Controls
         _clientControlsRoot = new GameObject("ClientControls", typeof(RectTransform));
         _clientControlsRoot.transform.SetParent(_onlineSection.transform, false);
-        PlaceTopBox(_clientControlsRoot.GetComponent<RectTransform>(), 254f, 44f);
-        var btnReady = NativeCoopTheme.CreatePixelButton(_clientControlsRoot.transform, "BtnReady", NativeCoopTheme.L("Готов!", "Set Ready"), 19f, () =>
+        PlaceTopBox(_clientControlsRoot.GetComponent<RectTransform>(), 254f, 92f);
+        var cReadyRow = MakeRow(_clientControlsRoot.transform, "ClientReadyRow", 0f, 44f);
+        var btnReady = NativeCoopTheme.CreatePixelButton(cReadyRow, "BtnReady", NativeCoopTheme.L("Готов к погружению!", "Set Ready"), 19f, () =>
         {
             if (_runtime.Session.Peers.TryGetValue(_runtime.Session.LocalPeerId, out var me))
                 _runtime.Session.SetLocalReady(!me.IsReady);
         }, NativeCoopTheme.ButtonActiveSprite);
         NativeCoopTheme.StretchFill(btnReady.GetComponent<RectTransform>());
         _readyBtnText = btnReady.GetComponentInChildren<TextMeshProUGUI>();
+
+        _clientWaitHint = NativeCoopTheme.CreateText(_clientControlsRoot.transform, "ClientWaitHint",
+            NativeCoopTheme.L("Ожидание запуска игры от Хоста...", "Waiting for Host to launch the game..."),
+            17f, NativeCoopTheme.TextMuted, TextAlignmentOptions.Center);
+        PlaceTopBox(_clientWaitHint.rectTransform, 52f, 30f);
 
         // Disconnect Button at bottom
         var discBtn = NativeCoopTheme.CreatePixelButton(_onlineSection.transform, "BtnDisconnect",
@@ -734,6 +780,15 @@ public sealed class LobbyMenuUI
 
         _chatInput = NativeCoopTheme.CreatePixelInput(sendRow.transform, "ChatInput", "", 18f, NativeCoopTheme.L("Сообщение отряду...", "Message party..."));
         PlaceH(_chatInput.GetComponent<RectTransform>(), 0f, 0.78f);
+        _chatInput.onSubmit.AddListener(txt =>
+        {
+            if (!string.IsNullOrWhiteSpace(txt))
+            {
+                _runtime.Session.SendChat(txt);
+                _chatInput.text = string.Empty;
+                _chatInput.ActivateInputField();
+            }
+        });
 
         var btnSend = NativeCoopTheme.CreatePixelButton(sendRow.transform, "BtnSend", NativeCoopTheme.L("Отправить", "Send"), 18f, () =>
         {
@@ -841,10 +896,14 @@ public sealed class LobbyMenuUI
                 _rosterBodyText.text = sb.ToString().TrimEnd();
 
                 bool isHost = session.Role == SessionRole.Host;
+                bool onTitle = _runtime.IsOnTitleScene();
                 _hostControlsRoot.SetActive(isHost);
                 _clientControlsRoot.SetActive(!isHost);
                 if (isHost)
                 {
+                    if (_hostTitleLaunchRow != null) _hostTitleLaunchRow.SetActive(onTitle);
+                    if (_hostInGameRow != null) _hostInGameRow.SetActive(!onTitle);
+                    if (_btnTitleContinue != null) _btnTitleContinue.interactable = _runtime.CanContinueTitleSave();
                     _pauseBtnText.text = _runtime.TimePause.GlobalPaused
                         ? NativeCoopTheme.L("Снять паузу", "Resume World")
                         : NativeCoopTheme.L("Пауза мира", "Pause World");
@@ -855,6 +914,8 @@ public sealed class LobbyMenuUI
                     _readyBtnText.text = me.IsReady
                         ? NativeCoopTheme.L("Отменить готовность", "Set Not Ready")
                         : NativeCoopTheme.L("Готов к погружению!", "Set Ready");
+                    if (_clientWaitHint != null)
+                        _clientWaitHint.gameObject.SetActive(onTitle);
                 }
             }
         }

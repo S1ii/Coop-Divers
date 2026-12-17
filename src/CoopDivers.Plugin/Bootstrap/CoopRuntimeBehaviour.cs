@@ -135,6 +135,78 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
 
     public void DisconnectSession(string reason) => Session.Stop(reason);
 
+    public void CloseLobbyModal()
+    {
+        if (_ui != null) _ui.IsVisible = false;
+    }
+
+    public bool IsOnTitleScene()
+    {
+        var sc = SceneManager.GetActiveScene().name ?? string.Empty;
+        return sc.IndexOf("Title", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    public bool CanContinueTitleSave()
+    {
+        try
+        {
+            return Singleton<DR.Save.SaveSystem>.hasInstance
+                && Singleton<DR.Save.SaveSystem>.Instance.GameDataManager != null
+                && Singleton<DR.Save.SaveSystem>.Instance.GameDataManager.HasPrevData;
+        }
+        catch { return false; }
+    }
+
+    public void StartCoopContinue()
+    {
+        if (Session.Role != SessionRole.Host) return;
+        CloseLobbyModal();
+        try
+        {
+            var tm = UnityEngine.Object.FindFirstObjectByType<DR.Title.TitleManager>();
+            if (tm != null)
+            {
+                tm.OnContinueGame();
+                _log.LogInfo("[Coop] Host started co-op game (Continue) directly from Co-op Lobby.");
+            }
+        }
+        catch (Exception ex) { _log.LogWarning($"[Coop] StartCoopContinue failed: {ex.Message}"); }
+    }
+
+    public void StartCoopNewGame()
+    {
+        if (Session.Role != SessionRole.Host) return;
+        CloseLobbyModal();
+        try
+        {
+            var tm = UnityEngine.Object.FindFirstObjectByType<DR.Title.TitleManager>();
+            if (tm != null)
+            {
+                var m = HarmonyLib.AccessTools.Method(typeof(DR.Title.TitleManager), "OnNewGame")
+                    ?? HarmonyLib.AccessTools.Method(typeof(DR.Title.TitleManager), "NewGame");
+                m?.Invoke(tm, null);
+                _log.LogInfo("[Coop] Host started co-op game (New Game) directly from Co-op Lobby.");
+            }
+        }
+        catch (Exception ex) { _log.LogWarning($"[Coop] StartCoopNewGame failed: {ex.Message}"); }
+    }
+
+    public void OpenCoopLoadSave()
+    {
+        if (Session.Role != SessionRole.Host) return;
+        CloseLobbyModal();
+        try
+        {
+            var tm = UnityEngine.Object.FindFirstObjectByType<DR.Title.TitleManager>();
+            if (tm != null)
+            {
+                tm.OnLoadGame();
+                _log.LogInfo("[Coop] Host opened Load Save popup directly from Co-op Lobby.");
+            }
+        }
+        catch (Exception ex) { _log.LogWarning($"[Coop] OpenCoopLoadSave failed: {ex.Message}"); }
+    }
+
     public void SyncHostSaveToAllClients()
     {
         if (Session.Role != SessionRole.Host) return;

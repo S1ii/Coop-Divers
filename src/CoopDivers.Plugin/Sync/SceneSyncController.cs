@@ -54,6 +54,9 @@ public sealed class SceneSyncController
         if (!string.IsNullOrEmpty(current) && current != _lastReportedScene)
         {
             _lastReportedScene = current;
+            // Clear stale fish/world object caches from the previous scene/dive!
+            FishSyncController.Instance?.ResetScene();
+            WorldSyncController.Instance?.OnSceneReset();
             if (_session.Role == SessionRole.Host)
             {
                 _session.SetPeerScene(PeerId.Host, current);
@@ -287,6 +290,8 @@ public sealed class SceneSyncController
                 : UnityEngine.Object.FindFirstObjectByType<SceneLoader>();
             if (loader == null) return;
             _applyingRemoteTransition = true;
+            // Auto-close Co-op lobby window so Client enters gameplay/cutscenes cleanly!
+            Bootstrap.CoopRuntimeBehaviour.Instance?.CloseLobbyModal();
             UnityEngine.Random.InitState(tr.RandomSeed);
 
             // Ensure SOSingletonFacade (autoTalker, dialogueDictionary, etc.) & managers are initialized

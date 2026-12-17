@@ -275,6 +275,12 @@ public sealed class HubAndSaveSyncController
 
                 if (saveSys.GameDataManager.TryLoadFromJson(gameJson, out var gData) && gData != null)
                 {
+                    // Guard: never overwrite an already-initialized campaign save with a blank Title default!
+                    if (_clientHasLoadedCampaignOnce && gData.GameInfo?.IntroChecked != true)
+                    {
+                        _log.LogInfo("[SaveSync] Ignored uninitialized Title save overwrite on active campaign.");
+                        return true;
+                    }
                     if (preservedPersonal != null)
                     {
                         RestorePersonalFields(gData, preservedPersonal);

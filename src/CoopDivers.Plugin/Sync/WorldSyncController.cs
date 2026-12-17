@@ -204,27 +204,35 @@ public sealed class WorldSyncController
                     Consumed = approved
                 };
                 _session.BroadcastAll(res, DeliveryChannel.ReliableOrdered);
-                if (approved && _trackedPickups.TryGetValue(req.ObjectId, out var hostItem) && hostItem != null)
+                if (approved)
                 {
-                    _applyingRemote = true;
-                    try { hostItem.DestroyItem(); }
-                    finally { _applyingRemote = false; }
+                    var hostItem = FindPickupById(req.ObjectId);
+                    if (hostItem != null)
+                    {
+                        _applyingRemote = true;
+                        try { hostItem.DestroyItem(); }
+                        finally { _applyingRemote = false; }
+                    }
                 }
                 break;
 
             case WorldInteractionResultPacket result when _session.Role == SessionRole.Client:
-                if (result.Consumed && _trackedPickups.TryGetValue(result.ObjectId, out var item) && item != null)
+                if (result.Consumed)
                 {
-                    _applyingRemote = true;
-                    try
+                    var item = FindPickupById(result.ObjectId);
+                    if (item != null)
                     {
-                        if (result.Approved && result.GrantedPeerId == _session.LocalPeerId.Value &&
-                            Singleton<InGameManager>.hasInstance && Singleton<InGameManager>.Instance.playerCharacter != null)
-                            item.SuccessInteract(Singleton<InGameManager>.Instance.playerCharacter);
-                        else
-                            item.DestroyItem();
+                        _applyingRemote = true;
+                        try
+                        {
+                            if (result.Approved && result.GrantedPeerId == _session.LocalPeerId.Value &&
+                                Singleton<InGameManager>.hasInstance && Singleton<InGameManager>.Instance.playerCharacter != null)
+                                item.SuccessInteract(Singleton<InGameManager>.Instance.playerCharacter);
+                            else
+                                item.DestroyItem();
+                        }
+                        finally { _applyingRemote = false; }
                     }
-                    finally { _applyingRemote = false; }
                 }
                 break;
 
@@ -281,6 +289,21 @@ public sealed class WorldSyncController
                 }
                 break;
         }
+    }
+
+    private PickupInstanceItem? FindPickupById(uint objectId)
+    {
+        if (_trackedPickups.TryGetValue(objectId, out var cached) && cached != null)
+            return cached;
+        foreach (var cand in UnityEngine.Object.FindObjectsByType<PickupInstanceItem>(FindObjectsSortMode.None))
+        {
+            if (cand != null && ComputeObjectId(cand) == objectId)
+            {
+                _trackedPickups[objectId] = cand;
+                return cand;
+            }
+        }
+        return null;
     }
 }
 

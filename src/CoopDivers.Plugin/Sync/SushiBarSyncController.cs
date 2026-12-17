@@ -215,11 +215,18 @@ public sealed class SushiBarSyncController
         }
     }
 
+    private static int ComputeTableKey(SushiBarTable table)
+    {
+        // Deterministic spatial key shared identically between Host & Client (never Unity InstanceID!)
+        var p = table.transform.position;
+        return Mathf.RoundToInt(p.x * 10f) * 1000 + Mathf.RoundToInt(p.y * 10f);
+    }
+
     public void OnTableTrashChanged(SushiBarTable table, bool enable)
     {
         if (_applyingRemote || _session == null || !_session.IsConnected || _session.Role != SessionRole.Host || table == null)
             return;
-        int seatId = table.GetInstanceID() & 0xFFFF;
+        int seatId = ComputeTableKey(table);
         _session.BroadcastAll(new SushiActionResultPacket
         {
             ActorPeerId = PeerId.Host.Value,
@@ -241,7 +248,7 @@ public sealed class SushiBarSyncController
         if (_applyingRemote || _session == null || !_session.IsConnected || table == null)
             return true;
 
-        int seatId = table.GetInstanceID() & 0xFFFF;
+        int seatId = ComputeTableKey(table);
         if (_session.Role == SessionRole.Host)
         {
             _session.BroadcastAll(new SushiActionResultPacket
@@ -374,7 +381,7 @@ public sealed class SushiBarSyncController
     {
         foreach (var table in UnityEngine.Object.FindObjectsByType<SushiBarTable>(FindObjectsSortMode.None))
         {
-            if (table != null && (table.GetInstanceID() & 0xFFFF) == seatId)
+            if (table != null && ComputeTableKey(table) == seatId)
             {
                 _applyingRemote = true;
                 try
