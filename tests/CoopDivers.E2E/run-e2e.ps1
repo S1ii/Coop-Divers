@@ -92,11 +92,10 @@ try {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $e2eCfgPath) | Out-Null
     Set-Content -Path $e2eCfgPath -Value "silent=1`nport=$BridgePort" -Encoding ASCII
 
-    # Launch minimized/hidden; Steam may relaunch the licensed binary, so we continuously sweep & hide its window
+    # Launch with ZERO CLI arguments so Steam NEVER shows the "Launch with custom parameters" confirmation dialog!
+    # All E2E configuration (silent=1, port=...) is read directly from BepInEx/config/CoopDivers.e2e.cfg.
     Start-Process -FilePath (Join-Path $GameDir "DaveTheDiver.exe") `
-        -ArgumentList "-screen-fullscreen 0 -screen-width 640 -screen-height 360 --coop-silent --coop-test-port=$BridgePort" `
-        -WorkingDirectory $GameDir `
-        -WindowStyle Minimized | Out-Null
+        -WorkingDirectory $GameDir | Out-Null
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $ready = $false

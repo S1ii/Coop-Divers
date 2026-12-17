@@ -12,9 +12,32 @@ using UnityEngine.SceneManagement;
 namespace CoopDivers.Plugin.Sync;
 
 /// <summary>
+/// Attached to Host's RemoteDiverAvatar hitbox so native Fish/Boss Damager collisions
+/// forward authoritative oxygen damage back to the owning remote client!
+/// </summary>
+internal sealed class RemoteDiverDamageProxy : MonoBehaviour, IDamageable
+{
+    public PeerId OwnerPeerId;
+    public Action<PeerId, float>? OnRemoteDiverDamaged;
+    public Func<PeerId, bool>? IsRemoteDiverDead;
+
+    public bool IsDead() => IsRemoteDiverDead?.Invoke(OwnerPeerId) ?? false;
+
+    public void OnDie() { }
+
+    public bool OnTakeDamage(AttackData attackData, DefenseData defenseData)
+    {
+        if (attackData.damage > 0f)
+            OnRemoteDiverDamaged?.Invoke(OwnerPeerId, attackData.damage);
+        return true;
+    }
+}
+
+/// <summary>
 /// Replicates local player (PlayerCharacter / StaffDave / LobbyPlayer) transform, vitals, weapons,
-/// harpoon state, and renders interpolated RemoteDiverAvatars with a real Player-layer Collider2D
-/// hitbox so FishAISystem naturally targets all connected divers + supports Co-op Teammate Revive.
+/// bullet tracers, harpoon line, and renders interpolated RemoteDiverAvatars with a real Player-layer
+/// Collider2D + Damageable proxy so FishAISystem naturally targets and damages remote divers,
+/// plus Co-op Teammate Revive.
 /// </summary>
 public sealed class DiverSyncController
 {
@@ -28,6 +51,8 @@ public sealed class DiverSyncController
         public TextMesh Label = null!;
         public BoxCollider2D Hitbox = null!;
         public LineRenderer HarpoonLine = null!;
+        public LineRenderer BulletTracer = null!;
+        public float TracerTimeRemaining;
         public Vector3 TargetPos;
         public Vector3 Velocity;
         public float TargetRot;
@@ -91,7 +116,7 @@ public sealed class DiverSyncController
             localState.Y = localTransform.position.y;
             localState.Z = localTransform.position.z;
 
-            if (now - _lastTransformSend >= 0.05) // 20 Hz transform sync
+            if (now - _lastTransformSend >= 0.05) // 20 Hz
             {
                 _lastTransformSend = now;
                 var rb = localTransform.GetComponent<Rigidbody2D>();
@@ -112,7 +137,7 @@ public sealed class DiverSyncController
                 SendFromLocal(pkt, DeliveryChannel.Unreliable);
             }
 
-            if (now - _lastVitalsSend >= 0.25) // 4 Hz vitals sync
+            if (now - _lastVitalsSend >= 0.25) // 4 Hz
             {
                 _lastVitalsSend = now;
                 SendLocalVitals();
@@ -217,6 +242,18 @@ public sealed class DiverSyncController
         }
     }
 
+    private void HandleHostRemoteDiverDamaged(PeerId victim, float damage)
+    {
+        if (_session == null || _session.Role != SessionRole.Host || damage <= 0f) return;
+        _session.SendTo(victim, new DiverReviveEventPacket
+        {
+            TargetPeerId = victim.Value,
+            HelperPeerId = PeerId.Host.Value,
+            Phase = 3, // Negative oxygen delta (host-authoritative damage hit)
+            ProgressOrOxygen = -damage
+        }, DeliveryChannel.ReliableOrdered);
+    }
+
     public void HandlePacket(PeerId from, INetPacket pkt)
     {
         if (_session == null) return;
@@ -254,6 +291,7 @@ public sealed class DiverSyncController
                     wa.PeerId = from.Value;
                     _session.BroadcastExcept(from, wa, DeliveryChannel.ReliableOrdered);
                 }
+                ShowRemoteBulletTracer(new PeerId(wa.PeerId), wa);
                 break;
 
             case DiverHarpoonEventPacket hp:
@@ -271,10 +309,33 @@ public sealed class DiverSyncController
         }
     }
 
+    private void ShowRemoteBulletTracer(PeerId peer, DiverWeaponActionPacket wa)
+    {
+        if (wa.ActionKind != 0 || !_avatars.TryGetValue(peer, out var av) || av.BulletTracer == null) return;
+        var origin = new Vector3(wa.OriginX, wa.OriginY, av.Root != null ? av.Root.transform.position.z : 0f);
+        var dir = new Vector3(wa.DirX, wa.DirY, 0f).normalized;
+        if (dir.sqrMagnitude < 0.01f) dir = av.FlipX ? Vector3.left : Vector3.right;
+        av.BulletTracer.enabled = true;
+        av.BulletTracer.SetPosition(0, origin);
+        av.BulletTracer.SetPosition(1, origin + dir * 10f);
+        av.TracerTimeRemaining = 0.09f;
+    }
+
     private void HandleRevivePacket(PeerId from, DiverReviveEventPacket rv)
     {
         if (_session == null) return;
         var target = new PeerId(rv.TargetPeerId);
+        if (rv.Phase == 3 && target == _session.LocalPeerId && rv.ProgressOrOxygen < 0f)
+        {
+            try
+            {
+                if (Singleton<InGameManager>.hasInstance && Singleton<InGameManager>.Instance.playerCharacter?.BreathHandler != null)
+                    Singleton<InGameManager>.Instance.playerCharacter.BreathHandler.SetHitHP(-rv.ProgressOrOxygen);
+            }
+            catch { }
+            return;
+        }
+
         if (_session.Role == SessionRole.Host && rv.Phase == 1)
         {
             if (Ledger.AdvanceRevive(target, rv.ProgressOrOxygen, 0.4f, out bool revivedNow) && revivedNow)
@@ -335,7 +396,7 @@ public sealed class DiverSyncController
     private void ApplyRemoteHarpoonVisual(PeerId peer, DiverHarpoonEventPacket hp)
     {
         if (!_avatars.TryGetValue(peer, out var av) || av.HarpoonLine == null) return;
-        bool show = hp.HarpoonState != 0; // Attached = 0
+        bool show = hp.HarpoonState != 0;
         av.HarpoonLine.enabled = show;
         if (show && av.Root != null)
         {
@@ -375,6 +436,13 @@ public sealed class DiverSyncController
                     av.Renderer.sprite = localSprite.sprite;
             }
 
+            if (av.TracerTimeRemaining > 0f)
+            {
+                av.TracerTimeRemaining -= dt;
+                if (av.TracerTimeRemaining <= 0f && av.BulletTracer != null)
+                    av.BulletTracer.enabled = false;
+            }
+
             if (av.Label != null && _session.Peers.TryGetValue(av.PeerId, out var info))
             {
                 var st = Ledger.GetOrCreate(av.PeerId);
@@ -390,7 +458,6 @@ public sealed class DiverSyncController
         var go = new GameObject($"CoopRemoteDiver_{av.PeerId.Value}");
         go.transform.position = av.TargetPos;
 
-        // Place hitbox on local Player layer so FishAISystem Collider2D detection naturally targets remote divers!
         if (Singleton<InGameManager>.hasInstance && Singleton<InGameManager>.Instance.playerCharacter != null)
             go.layer = Singleton<InGameManager>.Instance.playerCharacter.gameObject.layer;
 
@@ -407,11 +474,31 @@ public sealed class DiverSyncController
         col.isTrigger = true;
         col.size = new Vector2(1.1f, 1.8f);
 
+        if (_session != null && _session.Role == SessionRole.Host)
+        {
+            var proxy = go.AddComponent<RemoteDiverDamageProxy>();
+            proxy.OwnerPeerId = av.PeerId;
+            proxy.OnRemoteDiverDamaged = HandleHostRemoteDiverDamaged;
+            proxy.IsRemoteDiverDead = pid => Ledger.Divers.TryGetValue(pid, out var st) && (st.IsDead || st.IsDowned);
+            var dmgComp = go.AddComponent<Damageable>();
+            dmgComp.Init(proxy);
+        }
+
         var line = go.AddComponent<LineRenderer>();
         line.positionCount = 2;
         line.startWidth = 0.05f;
         line.endWidth = 0.03f;
         line.enabled = false;
+
+        var tracerObj = new GameObject("BulletTracer");
+        tracerObj.transform.SetParent(go.transform, false);
+        var tracer = tracerObj.AddComponent<LineRenderer>();
+        tracer.positionCount = 2;
+        tracer.startWidth = 0.06f;
+        tracer.endWidth = 0.02f;
+        tracer.startColor = Color.yellow;
+        tracer.endColor = new Color(1f, 0.8f, 0.2f, 0.1f);
+        tracer.enabled = false;
 
         var labelObj = new GameObject("Nameplate");
         labelObj.transform.SetParent(go.transform, false);
@@ -428,6 +515,7 @@ public sealed class DiverSyncController
         av.Renderer = sr;
         av.Hitbox = col;
         av.HarpoonLine = line;
+        av.BulletTracer = tracer;
         av.Label = tm;
     }
 
@@ -544,8 +632,6 @@ internal static class GunWeaponFireSyncPatch
 [HarmonyPatch(typeof(HarpoonWeaponHandler), nameof(HarpoonWeaponHandler.StartHookingState))]
 internal static class HarpoonHookSyncPatch
 {
-    private static void Postfix(HarpoonWeaponHandler __instance)
-    {
+    private static void Postfix(HarpoonWeaponHandler __instance) =>
         DiverSyncController.Instance?.NotifyLocalHarpoonState(__instance);
-    }
 }

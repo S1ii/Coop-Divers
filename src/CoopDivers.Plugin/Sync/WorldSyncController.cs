@@ -12,8 +12,8 @@ using UnityEngine.SceneManagement;
 namespace CoopDivers.Plugin.Sync;
 
 /// <summary>
-/// Unified world-object &amp; IInteractionObject synchronizer (pickups, chests, escape pods,
-/// mirrors, and puzzle states) backed by WorldInteractionLedger.
+/// Unified world-object &amp; IInteractionObject synchronizer (pickups, escape pods, mirrors,
+/// and puzzle states) backed by WorldInteractionLedger.
 /// </summary>
 public sealed class WorldSyncController
 {
@@ -22,6 +22,7 @@ public sealed class WorldSyncController
     private readonly ManualLogSource _log;
     private CoopSession? _session;
     private readonly Dictionary<uint, PickupInstanceItem> _trackedPickups = new();
+    private readonly Dictionary<uint, PuzzleStateSaveObject> _trackedPuzzles = new();
     private bool _applyingRemote;
 
     public WorldInteractionLedger Ledger { get; } = new();
@@ -37,12 +38,14 @@ public sealed class WorldSyncController
         _session = session;
         Ledger.Reset();
         _trackedPickups.Clear();
+        _trackedPuzzles.Clear();
     }
 
     public void OnSceneReset()
     {
         Ledger.Reset();
         _trackedPickups.Clear();
+        _trackedPuzzles.Clear();
     }
 
     public void OnPeerLeft(PeerId peer) => Ledger.ReleaseAllForPeer(peer);
@@ -91,7 +94,6 @@ public sealed class WorldSyncController
             return true;
         }
 
-        // Client requests Host authorization before destroying pickup locally
         _session.SendTo(PeerId.Host, new WorldInteractionRequestPacket
         {
             SceneEpoch = _session.SceneEpoch,
@@ -99,6 +101,24 @@ public sealed class WorldSyncController
             Kind = 0
         }, DeliveryChannel.ReliableOrdered);
         return false;
+    }
+
+    public void NotifyPuzzleSaved(PuzzleStateSaveObject puzzle, bool solved)
+    {
+        if (_applyingRemote || _session == null || !_session.IsConnected || puzzle == null) return;
+        uint id = ComputeObjectId(puzzle);
+        _trackedPuzzles[id] = puzzle;
+        var pkt = new WorldObjectStatePacket
+        {
+            SceneEpoch = _session.SceneEpoch,
+            ObjectId = id,
+            StateValue = solved ? 1 : 0,
+            Active = solved
+        };
+        if (_session.Role == SessionRole.Host)
+            _session.BroadcastAll(pkt, DeliveryChannel.ReliableOrdered);
+        else
+            _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
     }
 
     public void NotifyEscapeTriggered(string kind, Component comp)
@@ -121,7 +141,7 @@ public sealed class WorldSyncController
             {
                 SceneEpoch = _session.SceneEpoch,
                 ObjectId = id,
-                Kind = 2
+                Kind = kind == "EscapeMirror" ? (byte)3 : (byte)2
             }, DeliveryChannel.ReliableOrdered);
         }
     }
@@ -158,14 +178,21 @@ public sealed class WorldSyncController
                     {
                         if (result.Approved && result.GrantedPeerId == _session.LocalPeerId.Value &&
                             Singleton<InGameManager>.hasInstance && Singleton<InGameManager>.Instance.playerCharacter != null)
-                        {
                             item.SuccessInteract(Singleton<InGameManager>.Instance.playerCharacter);
-                        }
                         else
-                        {
                             item.DestroyItem();
-                        }
                     }
+                    finally { _applyingRemote = false; }
+                }
+                break;
+
+            case WorldObjectStatePacket st:
+                if (_session.Role == SessionRole.Host)
+                    _session.BroadcastExcept(from, st, DeliveryChannel.ReliableOrdered);
+                if (_trackedPuzzles.TryGetValue(st.ObjectId, out var p) && p != null)
+                {
+                    _applyingRemote = true;
+                    try { p.Save(st.StateValue != 0); }
                     finally { _applyingRemote = false; }
                 }
                 break;
@@ -185,4 +212,18 @@ internal static class EscapePodSyncPatch
 {
     private static void Postfix(EscapePodZone __instance) =>
         WorldSyncController.Instance?.NotifyEscapeTriggered("EscapePod", __instance);
+}
+
+[HarmonyPatch(typeof(EscapeMirror), nameof(EscapeMirror.SuccessInteract))]
+internal static class EscapeMirrorSyncPatch
+{
+    private static void Postfix(EscapeMirror __instance) =>
+        WorldSyncController.Instance?.NotifyEscapeTriggered("EscapeMirror", __instance);
+}
+
+[HarmonyPatch(typeof(PuzzleStateSaveObject), nameof(PuzzleStateSaveObject.Save))]
+internal static class PuzzleSaveSyncPatch
+{
+    private static void Postfix(PuzzleStateSaveObject __instance, bool solve) =>
+        WorldSyncController.Instance?.NotifyPuzzleSaved(__instance, solve);
 }

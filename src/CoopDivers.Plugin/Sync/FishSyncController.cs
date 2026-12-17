@@ -13,8 +13,8 @@ using UnityEngine.SceneManagement;
 namespace CoopDivers.Plugin.Sync;
 
 /// <summary>
-/// Host-authoritative Fish AI replication across FishAISystem and SABaseFishSystem.
-/// Host runs AI &amp; physics, broadcasts compact batches (15 Hz), and validates client damage/loot.
+/// Host-authoritative Fish AI replication across FishAISystem and SABaseFishSystem,
+/// deterministic FishAllocator group seeding, harpoon hook locks, and multi-diver aggro.
 /// </summary>
 public sealed class FishSyncController
 {
@@ -64,6 +64,15 @@ public sealed class FishSyncController
 
     public void OnPeerLeft(PeerId peer) => Ledger.ReleaseAllHooksForPeer(peer);
 
+    public void SeedAllocatorDeterministically(FishAllocator allocator)
+    {
+        if (_session == null || !_session.IsConnected || allocator == null) return;
+        int baseSeed = SceneSyncController.Instance?.Roadmap.FishSpawnSeed ?? (int)_session.SessionId;
+        var pos = allocator.transform.position;
+        uint allocHash = DeterministicId.FromObject(allocator.gameObject.scene.name ?? "", allocator.gameObject.name, pos.x, pos.y);
+        UnityEngine.Random.InitState(baseSeed ^ (int)allocHash);
+    }
+
     public uint GetOrRegisterFishId(FishAISystem fish)
     {
         int iid = fish.GetInstanceID();
@@ -91,7 +100,7 @@ public sealed class FishSyncController
 
         if (_session.Role == SessionRole.Host)
         {
-            if (now - _lastBatchSend >= 0.066) // ~15 Hz
+            if (now - _lastBatchSend >= 0.066)
             {
                 _lastBatchSend = now;
                 SendHostFishBatches();
@@ -146,11 +155,7 @@ public sealed class FishSyncController
         foreach (var kv in _hostFish)
         {
             var f = kv.Value;
-            if (f == null)
-            {
-                deadIds.Add(kv.Key);
-                continue;
-            }
+            if (f == null) { deadIds.Add(kv.Key); continue; }
             if (!f.gameObject.activeInHierarchy) continue;
 
             float hp = ReadFishHp(f, out float maxHp);
@@ -160,9 +165,7 @@ public sealed class FishSyncController
             if (f.IsCorpseRP != null && f.IsCorpseRP.Value) flags |= 2;
             if (hp <= 0f) flags |= 1;
 
-            ushort hookedBy = 0;
-            if (Ledger.TryGet(kv.Key, out var rec))
-                hookedBy = rec.HookedBy.Value;
+            ushort hookedBy = Ledger.TryGet(kv.Key, out var rec) ? rec.HookedBy.Value : (ushort)0;
 
             batch.Add(new FishSnapshotEntry
             {
@@ -182,25 +185,13 @@ public sealed class FishSyncController
 
             if (batch.Count >= 24)
             {
-                _session.BroadcastAll(new FishSnapshotBatchPacket
-                {
-                    SceneEpoch = _session.SceneEpoch,
-                    Tick = _tick,
-                    Entries = batch.ToArray()
-                }, DeliveryChannel.Unreliable);
+                _session.BroadcastAll(new FishSnapshotBatchPacket { SceneEpoch = _session.SceneEpoch, Tick = _tick, Entries = batch.ToArray() }, DeliveryChannel.Unreliable);
                 batch.Clear();
             }
         }
 
         if (batch.Count > 0)
-        {
-            _session.BroadcastAll(new FishSnapshotBatchPacket
-            {
-                SceneEpoch = _session.SceneEpoch,
-                Tick = _tick,
-                Entries = batch.ToArray()
-            }, DeliveryChannel.Unreliable);
-        }
+            _session.BroadcastAll(new FishSnapshotBatchPacket { SceneEpoch = _session.SceneEpoch, Tick = _tick, Entries = batch.ToArray() }, DeliveryChannel.Unreliable);
 
         foreach (var id in deadIds) _hostFish.Remove(id);
     }
@@ -240,7 +231,6 @@ public sealed class FishSyncController
             return true;
         }
 
-        // Client forwards damage request to Host instead of mutating local fish HP authoritatively
         _session.SendTo(PeerId.Host, new FishDamageRequestPacket
         {
             SceneEpoch = _session.SceneEpoch,
@@ -259,6 +249,9 @@ public sealed class FishSyncController
             case FishDamageRequestPacket dmg when _session.Role == SessionRole.Host:
                 if (_hostFish.TryGetValue(dmg.FishId, out var hostFish) && hostFish != null)
                 {
+                    if (dmg.IsHarpoonHook && !Ledger.TryAcquireHarpoonHook(dmg.FishId, from))
+                        return;
+
                     _applyingRemote = true;
                     try
                     {
@@ -312,6 +305,13 @@ public sealed class FishSyncController
             return 100f;
         }
     }
+}
+
+[HarmonyPatch(typeof(FishAllocator), nameof(FishAllocator.GetRandomFishGroup))]
+internal static class FishAllocatorSeedPatch
+{
+    private static void Prefix(FishAllocator __instance) =>
+        FishSyncController.Instance?.SeedAllocatorDeterministically(__instance);
 }
 
 [HarmonyPatch(typeof(FishAISystem), nameof(FishAISystem.SetHPDamage))]

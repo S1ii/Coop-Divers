@@ -12,8 +12,9 @@ using SushiBar;
 namespace CoopDivers.Plugin.Sync;
 
 /// <summary>
-/// Synchronizes Host DR.Save bundles (SHA-256 verified, chunked transfer) to joining Clients
-/// and replicates shared IngredientsStorage deltas in real time.
+/// Synchronizes Host DR.Save bundles (SHA-256 verified, chunked transfer) into Client memory
+/// WITHOUT overwriting the Client's local single-player disk saves, plus real-time synchronization
+/// of CommonDefine (Gold/Bei), IngredientsStorage, and pooled remote dive catches (LootBox -> IngredientsStorage).
 /// </summary>
 public sealed class HubAndSaveSyncController
 {
@@ -22,10 +23,12 @@ public sealed class HubAndSaveSyncController
     private readonly ManualLogSource _log;
     private CoopSession? _session;
     private readonly SaveTransferAssembler _clientAssembler = new();
+    private readonly List<(int ItemTid, int Count, int Grade)> _remoteDiveCatches = new();
     private uint _nextTransferId = 1;
     private bool _applyingRemote;
 
     public string LastSaveSyncStatus { get; private set; } = "Idle";
+    public int PooledRemoteCatchCount => _remoteDiveCatches.Count;
 
     public HubAndSaveSyncController(ManualLogSource log)
     {
@@ -37,7 +40,16 @@ public sealed class HubAndSaveSyncController
     {
         _session = session;
         _clientAssembler.Reset();
+        _remoteDiveCatches.Clear();
         LastSaveSyncStatus = "Ready";
+    }
+
+    public bool AllowLocalDiskSave()
+    {
+        // Clients NEVER overwrite their local single-player save files while playing on a Host's campaign!
+        if (_session != null && _session.IsConnected && _session.Role == SessionRole.Client)
+            return false;
+        return true;
     }
 
     public void SendHostSaveBundleToPeer(PeerId peer)
@@ -66,9 +78,49 @@ public sealed class HubAndSaveSyncController
         }
     }
 
+    private bool ApplyHostSaveInMemory(string gameJson, string playerJson, string photoJson, out string error)
+    {
+        error = string.Empty;
+        try
+        {
+            if (!Singleton<DR.Save.SaveSystem>.hasInstance)
+            {
+                error = "SaveSystem not initialized";
+                return false;
+            }
+            var saveSys = Singleton<DR.Save.SaveSystem>.Instance;
+            bool loadedGame = false;
+            if (!string.IsNullOrWhiteSpace(gameJson) && gameJson != "{}" && saveSys.GameDataManager != null)
+            {
+                if (saveSys.GameDataManager.TryLoadFromJson(gameJson, out var gData) && gData != null)
+                {
+                    saveSys.GameDataManager.SetLoadedData(gData);
+                    saveSys.GameDataManager.SetLastSavedTurn();
+                    loadedGame = true;
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(photoJson) && photoJson != "{}" && saveSys.PhotoDataManager != null)
+            {
+                if (saveSys.PhotoDataManager.TryLoadFromJson(photoJson, out var phData) && phData != null)
+                    saveSys.PhotoDataManager.SetLoadedData(phData);
+            }
+            if (!string.IsNullOrWhiteSpace(playerJson) && playerJson != "{}" && saveSys.PlayerDataManager != null)
+            {
+                if (saveSys.PlayerDataManager.TryLoadFromJson(playerJson, out var plData) && plData != null)
+                    saveSys.PlayerDataManager.SetLoadedData(plData);
+            }
+            return loadedGame || gameJson == "{}";
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return false;
+        }
+    }
+
     public void OnLocalIngredientsAdded(int id, int count, Place place)
     {
-        if (_applyingRemote || _session == null || !_session.IsConnected) return;
+        if (_applyingRemote || _session == null || !_session.IsConnected || count == 0) return;
         int total = SingletonNoMono<IngredientsStorage>.hasInstance
             ? SingletonNoMono<IngredientsStorage>.Instance.GetPlaceIngredientsCount(id, place)
             : count;
@@ -86,6 +138,55 @@ public sealed class HubAndSaveSyncController
             _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
     }
 
+    public void OnLocalGoodsAdded(GoodsType type, int delta)
+    {
+        if (_applyingRemote || _session == null || !_session.IsConnected || delta == 0) return;
+        var pkt = new EconomyDeltaPacket
+        {
+            GoodsType = (int)type,
+            Delta = delta,
+            AuthoritativeTotal = 0
+        };
+        if (_session.Role == SessionRole.Host)
+            _session.BroadcastAll(pkt, DeliveryChannel.ReliableOrdered);
+        else
+            _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
+    }
+
+    public void OnLocalLootBoxAdded(int itemTid, int count, int grade)
+    {
+        if (_applyingRemote || _session == null || !_session.IsConnected || itemTid <= 0 || count <= 0) return;
+        if (_session.Role == SessionRole.Client)
+        {
+            _session.SendTo(PeerId.Host, new DiverLootEventPacket
+            {
+                PeerId = _session.LocalPeerId.Value,
+                ItemTid = itemTid,
+                Count = count,
+                Grade = grade
+            }, DeliveryChannel.ReliableOrdered);
+        }
+    }
+
+    public void FlushRemoteCatchesOnDiveResult()
+    {
+        if (_session == null || _session.Role != SessionRole.Host || _remoteDiveCatches.Count == 0) return;
+        if (!SingletonNoMono<LootBox>.hasInstance) return;
+
+        _applyingRemote = true;
+        try
+        {
+            var box = SingletonNoMono<LootBox>.Instance;
+            foreach (var (tid, count, grade) in _remoteDiveCatches)
+            {
+                try { box.AddIgnoreOverloaded(tid, count, grade); } catch { }
+            }
+            _log.LogInfo($"[SaveSync] Merged {_remoteDiveCatches.Count} remote diver catch entries into Host dive results.");
+            _remoteDiveCatches.Clear();
+        }
+        finally { _applyingRemote = false; }
+    }
+
     public void HandlePacket(PeerId from, INetPacket pkt)
     {
         if (_session == null) return;
@@ -94,13 +195,16 @@ public sealed class HubAndSaveSyncController
             case SaveChunkPacket chunk when _session.Role == SessionRole.Client:
                 if (_clientAssembler.AddChunk(chunk, out var bundle) && bundle != null)
                 {
-                    bool ok = SaveBundleCodec.TryUnpack(bundle, out _, out _, out _, out var err);
-                    LastSaveSyncStatus = ok ? $"Verified host save ({bundle.Length} bytes)" : $"Save verify failed: {err}";
+                    bool unpacked = SaveBundleCodec.TryUnpack(bundle, out var gJson, out var pJson, out var phJson, out var err);
+                    bool applied = unpacked && ApplyHostSaveInMemory(gJson, pJson, phJson, out err);
+                    LastSaveSyncStatus = applied
+                        ? $"Loaded host save in-memory ({bundle.Length} bytes)"
+                        : $"Save sync failed: {err}";
                     _session.SendTo(PeerId.Host, new SaveAckPacket
                     {
                         TransferId = chunk.TransferId,
                         FingerprintHash = chunk.FingerprintHash,
-                        Loaded = ok,
+                        Loaded = applied,
                         Error = err
                     }, DeliveryChannel.ReliableOrdered);
                     _log.LogInfo($"[SaveSync] {LastSaveSyncStatus}");
@@ -113,15 +217,19 @@ public sealed class HubAndSaveSyncController
                 break;
 
             case IngredientsDeltaPacket ing:
+                ApplyIngredientDelta(ing);
                 if (_session.Role == SessionRole.Host)
-                {
-                    ApplyIngredientDelta(ing);
                     _session.BroadcastExcept(from, ing, DeliveryChannel.ReliableOrdered);
-                }
-                else
-                {
-                    ApplyIngredientDelta(ing);
-                }
+                break;
+
+            case EconomyDeltaPacket econ:
+                ApplyEconomyDelta(econ);
+                if (_session.Role == SessionRole.Host)
+                    _session.BroadcastExcept(from, econ, DeliveryChannel.ReliableOrdered);
+                break;
+
+            case DiverLootEventPacket loot when _session.Role == SessionRole.Host:
+                _remoteDiveCatches.Add((loot.ItemTid, loot.Count, loot.Grade));
                 break;
         }
     }
@@ -141,6 +249,39 @@ public sealed class HubAndSaveSyncController
         catch { }
         finally { _applyingRemote = false; }
     }
+
+    private void ApplyEconomyDelta(EconomyDeltaPacket econ)
+    {
+        if (!SingletonNoMono<CommonDefine>.hasInstance || econ.Delta == 0) return;
+        _applyingRemote = true;
+        try
+        {
+            SingletonNoMono<CommonDefine>.Instance.AddPlayerGoods((GoodsType)econ.GoodsType, econ.Delta);
+        }
+        catch { }
+        finally { _applyingRemote = false; }
+    }
+}
+
+[HarmonyPatch(typeof(DR.Save.SaveSystem), nameof(DR.Save.SaveSystem.SaveGameData))]
+internal static class ClientSaveGameGuardPatch
+{
+    private static bool Prefix(ref bool __result)
+    {
+        if (HubAndSaveSyncController.Instance != null && !HubAndSaveSyncController.Instance.AllowLocalDiskSave())
+        {
+            __result = true;
+            return false;
+        }
+        return true;
+    }
+}
+
+[HarmonyPatch(typeof(DR.Save.SaveSystem), nameof(DR.Save.SaveSystem.SaveAllData))]
+internal static class ClientSaveAllGuardPatch
+{
+    private static bool Prefix() =>
+        HubAndSaveSyncController.Instance?.AllowLocalDiskSave() ?? true;
 }
 
 [HarmonyPatch(typeof(IngredientsStorage), nameof(IngredientsStorage.AddIngredients))]
@@ -148,4 +289,28 @@ internal static class IngredientsAddSyncPatch
 {
     private static void Postfix(int ingredientsID, int count, Place place) =>
         HubAndSaveSyncController.Instance?.OnLocalIngredientsAdded(ingredientsID, count, place);
+}
+
+[HarmonyPatch(typeof(CommonDefine), nameof(CommonDefine.AddPlayerGoods))]
+internal static class EconomyAddGoodsSyncPatch
+{
+    private static void Postfix(GoodsType type, int value) =>
+        HubAndSaveSyncController.Instance?.OnLocalGoodsAdded(type, value);
+}
+
+[HarmonyPatch(typeof(LootBox), nameof(LootBox.Add))]
+internal static class LootBoxAddSyncPatch
+{
+    private static void Postfix(int id, int count, int bonusGrade, bool __result)
+    {
+        if (__result)
+            HubAndSaveSyncController.Instance?.OnLocalLootBoxAdded(id, count, bonusGrade);
+    }
+}
+
+[HarmonyPatch(typeof(LobbyPostRoutine), "StartDiveResultProcess")]
+internal static class LobbyPostRoutineMergePatch
+{
+    private static void Prefix() =>
+        HubAndSaveSyncController.Instance?.FlushRemoteCatchesOnDiveResult();
 }

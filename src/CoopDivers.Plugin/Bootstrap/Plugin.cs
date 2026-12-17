@@ -25,15 +25,48 @@ public sealed class Plugin : BaseUnityPlugin
             "Display name in co-op lobby (blank uses Steam persona name)");
 
         _patchRegistry = new HarmonyPatchRegistry(PluginGuid, Logger);
-        _patchRegistry.ApplyModule("Time", typeof(TimeManagerStopPatch), typeof(TimeManagerSetScalePatch));
-        _patchRegistry.ApplyModule("Scene", typeof(SceneContextUnloadablePatch), typeof(SceneLoaderChangeScenePatch), typeof(SceneLoaderGoToLevelPatch));
-        _patchRegistry.ApplyModule("Diver", typeof(GunWeaponFireSyncPatch), typeof(HarpoonHookSyncPatch));
-        _patchRegistry.ApplyModule("World", typeof(PickupInteractSyncPatch), typeof(EscapePodSyncPatch));
-        _patchRegistry.ApplyModule("Fish", typeof(FishDamageSyncPatch));
-        _patchRegistry.ApplyModule("Boss.Classic", typeof(ClassicBossDamagePatch));
-        _patchRegistry.ApplyModule("SushiBar", typeof(SushiCustomerServedPatch), typeof(SushiTableCleanPatch));
-        _patchRegistry.ApplyModule("Save", typeof(IngredientsAddSyncPatch));
-        _patchRegistry.ApplyModule("Story", typeof(DayManagerProceedPatch), typeof(DialogueSkipSyncPatch));
+        _patchRegistry.ApplyModule("Time",
+            typeof(TimeManagerStopPatch),
+            typeof(TimeManagerSetScalePatch));
+        _patchRegistry.ApplyModule("Scene",
+            typeof(SceneContextUnloadablePatch),
+            typeof(SceneContextBuildMapPatch),
+            typeof(SceneLoaderChangeScenePatch),
+            typeof(SceneLoaderGoToLevelPatch));
+        _patchRegistry.ApplyModule("Diver",
+            typeof(GunWeaponFireSyncPatch),
+            typeof(HarpoonHookSyncPatch));
+        _patchRegistry.ApplyModule("World",
+            typeof(PickupInteractSyncPatch),
+            typeof(EscapePodSyncPatch),
+            typeof(EscapeMirrorSyncPatch),
+            typeof(PuzzleSaveSyncPatch));
+        _patchRegistry.ApplyModule("Fish",
+            typeof(FishAllocatorSeedPatch),
+            typeof(FishDamageSyncPatch));
+        _patchRegistry.ApplyModule("Boss.Classic",
+            typeof(ClassicBossDamagePatch));
+        _patchRegistry.ApplyModule("SushiBar",
+            typeof(SushiBarOpenedSyncPatch),
+            typeof(SushiBarLastSpurtSyncPatch),
+            typeof(SushiBarFinishSyncPatch),
+            typeof(SushiOrderQueueAddPatch),
+            typeof(SushiCustomerServedPatch),
+            typeof(SushiCustomerServedDrinkPatch),
+            typeof(SushiTableCleanPatch));
+        _patchRegistry.ApplyModule("SaveAndEconomy",
+            typeof(ClientSaveGameGuardPatch),
+            typeof(ClientSaveAllGuardPatch),
+            typeof(IngredientsAddSyncPatch),
+            typeof(EconomyAddGoodsSyncPatch),
+            typeof(LootBoxAddSyncPatch),
+            typeof(LobbyPostRoutineMergePatch));
+        _patchRegistry.ApplyModule("Story",
+            typeof(DayManagerProceedPatch),
+            typeof(DialogueContinueSyncPatch),
+            typeof(DialogueSkipSyncPatch),
+            typeof(ScenarioDoneSequenceSyncPatch),
+            typeof(MissionAcceptSyncPatch));
 
         var hostObj = new GameObject("CoopDivers_Runtime");
         hostObj.hideFlags = HideFlags.HideAndDontSave;

@@ -12,8 +12,9 @@ using UnityEngine.SceneManagement;
 namespace CoopDivers.Plugin.Sync;
 
 /// <summary>
-/// Synchronizes scene transitions, deterministic Blue Hole additive roadmap (SceneContext),
-/// and split-depth union layer retention so Host never unloads a depth layer containing another diver.
+/// Synchronizes scene transitions, 100% deterministic Blue Hole additive roadmap generation
+/// (via SceneContext.BuildMapLayerData + BuildMapLayerDataByCheat), split-depth union layer
+/// retention, and coordinated Dive entry.
 /// </summary>
 public sealed class SceneSyncController
 {
@@ -24,6 +25,7 @@ public sealed class SceneSyncController
     private string _lastReportedScene = string.Empty;
     private double _lastLayerReportTime;
     private bool _applyingRemoteTransition;
+    private bool _applyingClientRoadmap;
 
     public SceneRoadmapLedger Roadmap { get; } = new();
     public string ActiveSceneName => SceneManager.GetActiveScene().name ?? string.Empty;
@@ -67,7 +69,6 @@ public sealed class SceneSyncController
             }
         }
 
-        // Report active loaded additive scene layers every 0.5s for split-depth protection
         if (now - _lastLayerReportTime >= 0.5)
         {
             _lastLayerReportTime = now;
@@ -116,6 +117,35 @@ public sealed class SceneSyncController
         return list.ToArray();
     }
 
+    public bool OnClientBeforeBuildMapLayerData(SceneContext ctx)
+    {
+        if (_applyingClientRoadmap || _session == null || !_session.IsConnected || _session.Role != SessionRole.Client)
+            return true;
+
+        if (Roadmap.OrderedLayers.Count == 0)
+            return true;
+
+        _applyingClientRoadmap = true;
+        try
+        {
+            ctx.BuildMapLayerDataByCheat(Roadmap.OrderedLayers.GetEnumerator());
+            UnityEngine.Random.InitState(Roadmap.FishSpawnSeed);
+            _log.LogInfo($"[SceneSync] Built exact Host Blue Hole map ({Roadmap.OrderedLayers.Count} layers, seed={Roadmap.FishSpawnSeed}).");
+            return false; // Skip client random generation!
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning($"[SceneSync] BuildMapLayerDataByCheat fallback: {ex.Message}");
+            return true;
+        }
+        finally
+        {
+            _applyingClientRoadmap = false;
+        }
+    }
+
+    public void OnHostAfterBuildMapLayerData() => TryBroadcastCurrentBlueHoleRoadmap();
+
     private void TryBroadcastCurrentBlueHoleRoadmap()
     {
         if (_session == null || _session.Role != SessionRole.Host) return;
@@ -136,6 +166,7 @@ public sealed class SceneSyncController
 
             int seed = (int)(_session.SessionId ^ (_session.SceneEpoch * 2654435761u));
             Roadmap.SetRoadmap(_session.SceneEpoch, tids, seed);
+            UnityEngine.Random.InitState(seed);
             _session.BroadcastAll(new MapRoadmapPacket
             {
                 SceneEpoch = _session.SceneEpoch,
@@ -157,12 +188,12 @@ public sealed class SceneSyncController
         if (string.IsNullOrEmpty(sceneName) || sceneName == SceneLoader.k_SceneName_EmptyScene)
             return;
 
-        // If split hubs are allowed, do not force-pull clients between peaceful hubs
         if (_session.Settings.AllowSplitHubs && IsPeacefulHubScene(sceneName))
             return;
 
         uint epoch = _session.AdvanceSceneEpoch();
         int seed = (int)(_session.SessionId ^ (epoch * 16777619u));
+        TryBroadcastCurrentBlueHoleRoadmap();
         _session.BroadcastAll(new SceneTransitionPacket
         {
             SceneEpoch = epoch,
@@ -178,6 +209,18 @@ public sealed class SceneSyncController
         || sceneName == SceneLoader.k_SceneName_Farm
         || sceneName == SceneLoader.k_SceneName_FishFarm
         || sceneName == SceneLoader.k_SceneName_SushiBar_Branch;
+
+    public bool TryLoadScene(string sceneName)
+    {
+        try
+        {
+            var loader = UnityEngine.Object.FindFirstObjectByType<SceneLoader>();
+            if (loader == null) return false;
+            loader.ChangeSceneAsync(sceneName, SceneTransitionType.FadeOutIn);
+            return true;
+        }
+        catch { return false; }
+    }
 
     public void HandlePacket(PeerId from, INetPacket pkt)
     {
@@ -195,7 +238,8 @@ public sealed class SceneSyncController
             case MapRoadmapPacket rm when _session.Role == SessionRole.Client:
                 Roadmap.SetRoadmap(rm.SceneEpoch, rm.LayerSceneTids, rm.FishSpawnSeed);
                 UnityEngine.Random.InitState(rm.FishSpawnSeed);
-                _log.LogInfo($"[SceneSync] Received Host Blue Hole roadmap ({rm.LayerSceneTids.Length} layers, seed={rm.FishSpawnSeed}).");
+                if (SingletonNoMono<SceneContext>.hasInstance)
+                    OnClientBeforeBuildMapLayerData(SingletonNoMono<SceneContext>.Instance);
                 break;
 
             case SceneTransitionPacket tr when _session.Role == SessionRole.Client:
@@ -246,20 +290,26 @@ internal static class SceneContextUnloadablePatch
     }
 }
 
+[HarmonyPatch(typeof(SceneContext), nameof(SceneContext.BuildMapLayerData))]
+internal static class SceneContextBuildMapPatch
+{
+    private static bool Prefix(SceneContext __instance) =>
+        SceneSyncController.Instance?.OnClientBeforeBuildMapLayerData(__instance) ?? true;
+
+    private static void Postfix() =>
+        SceneSyncController.Instance?.OnHostAfterBuildMapLayerData();
+}
+
 [HarmonyPatch(typeof(SceneLoader), nameof(SceneLoader.ChangeSceneAsync))]
 internal static class SceneLoaderChangeScenePatch
 {
-    private static void Prefix(string sceneName, SceneTransitionType sceneTranstionType)
-    {
+    private static void Prefix(string sceneName, SceneTransitionType sceneTranstionType) =>
         SceneSyncController.Instance?.OnHostInitiatedSceneChange(sceneName, sceneTranstionType);
-    }
 }
 
 [HarmonyPatch(typeof(SceneLoader), nameof(SceneLoader.GoToLevelScene), new[] { typeof(string), typeof(SceneTransitionType) })]
 internal static class SceneLoaderGoToLevelPatch
 {
-    private static void Prefix(string sceneName, SceneTransitionType transtionType)
-    {
+    private static void Prefix(string sceneName, SceneTransitionType transtionType) =>
         SceneSyncController.Instance?.OnHostInitiatedSceneChange(sceneName, transtionType);
-    }
 }

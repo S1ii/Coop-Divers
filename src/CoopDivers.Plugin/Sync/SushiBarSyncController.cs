@@ -11,8 +11,8 @@ using UnityEngine;
 namespace CoopDivers.Plugin.Sync;
 
 /// <summary>
-/// Host-authoritative Bancho Sushi Bar synchronizer built on Dave the Diver's native
-/// multi-waiter architecture (StaffDave : SushiBarStaff, SushiBarOrderQueue, SushiBarCustomer.m_ServingStaff).
+/// Host-authoritative Bancho Sushi Bar synchronizer covering shift phases (Open / LastSpurt / Closed),
+/// SushiBarOrderQueue dish tracking, customer seat sync, multi-waiter serving/drink/table-clean locks.
 /// </summary>
 public sealed class SushiBarSyncController
 {
@@ -22,8 +22,10 @@ public sealed class SushiBarSyncController
     private CoopSession? _session;
     private double _lastStateBroadcast;
     private bool _applyingRemote;
+    private byte _shiftPhase;
 
     public SushiBarLedger Ledger { get; } = new();
+    public byte ShiftPhase => _shiftPhase;
 
     public SushiBarSyncController(ManualLogSource log)
     {
@@ -35,6 +37,7 @@ public sealed class SushiBarSyncController
     {
         _session = session;
         Ledger.ResetShift();
+        _shiftPhase = 0;
     }
 
     public void OnPeerLeft(PeerId peer) => Ledger.ReleasePeerLocks(peer);
@@ -49,6 +52,41 @@ public sealed class SushiBarSyncController
             _lastStateBroadcast = now;
             BroadcastHostSeats();
         }
+    }
+
+    public void NotifyHostShiftPhase(byte phase)
+    {
+        _shiftPhase = phase;
+        if (phase == 1) Ledger.ResetShift();
+        if (_session == null || !_session.IsConnected || _session.Role != SessionRole.Host) return;
+        _session.BroadcastAll(new SushiShiftStatePacket
+        {
+            Phase = phase,
+            WasabiAmount = Ledger.WasabiAmount,
+            TotalRevenue = Ledger.TotalRevenue,
+            ServedCount = Ledger.ServedCount
+        }, DeliveryChannel.ReliableOrdered);
+        _log.LogInfo($"[SushiSync] Host shift phase -> {phase}");
+    }
+
+    public void OnOrderAddedToQueue(int recipeId)
+    {
+        if (_session == null || !_session.IsConnected || _session.Role != SessionRole.Host || recipeId <= 0)
+            return;
+        var dish = Ledger.EnqueueReadyDish(recipeId);
+        _session.BroadcastAll(new SushiOrderQueuePacket
+        {
+            Orders = new[]
+            {
+                new SushiOrderItem
+                {
+                    OrderInstanceId = dish.OrderInstanceId,
+                    RecipeId = dish.RecipeId,
+                    Status = 2,
+                    ClaimedByPeerId = 0
+                }
+            }
+        }, DeliveryChannel.ReliableOrdered);
     }
 
     private void BroadcastHostSeats()
@@ -68,7 +106,7 @@ public sealed class SushiBarSyncController
                 CustomerTid = tid,
                 State = (byte)c.CurrentState,
                 OrderedRecipeId = c.LastOrderedRecipeID,
-                OrderedDrinkQte = 0,
+                OrderedDrinkQte = c.IsDrinkOrderWaiting ? 1 : 0,
                 ServingPeerId = 0,
                 HasTrash = false
             });
@@ -76,22 +114,21 @@ public sealed class SushiBarSyncController
         }
 
         if (list.Count > 0)
-        {
             _session.BroadcastAll(new SushiCustomerBatchPacket { Seats = list.ToArray() }, DeliveryChannel.Unreliable);
-        }
     }
 
-    public bool OnCustomerServed(SushiBarCustomer customer)
+    public bool OnCustomerServed(SushiBarCustomer customer, bool isDrink)
     {
         if (_applyingRemote || _session == null || !_session.IsConnected || customer == null)
             return true;
 
+        byte actionKind = isDrink ? (byte)3 : (byte)1;
         if (_session.Role == SessionRole.Host)
         {
             _session.BroadcastAll(new SushiActionResultPacket
             {
                 ActorPeerId = PeerId.Host.Value,
-                ActionKind = 1,
+                ActionKind = actionKind,
                 SeatNumber = customer.SeatNumber,
                 Approved = true
             }, DeliveryChannel.ReliableOrdered);
@@ -100,7 +137,7 @@ public sealed class SushiBarSyncController
 
         _session.SendTo(PeerId.Host, new SushiActionRequestPacket
         {
-            ActionKind = 1,
+            ActionKind = actionKind,
             SeatNumber = customer.SeatNumber
         }, DeliveryChannel.ReliableOrdered);
         return false;
@@ -137,12 +174,16 @@ public sealed class SushiBarSyncController
         if (_session == null) return;
         switch (pkt)
         {
+            case SushiShiftStatePacket shift when _session.Role == SessionRole.Client:
+                _shiftPhase = shift.Phase;
+                Ledger.WasabiAmount = shift.WasabiAmount;
+                break;
+
             case SushiActionRequestPacket req when _session.Role == SessionRole.Host:
                 bool ok = req.ActionKind switch
                 {
                     0 => Ledger.TryClaimDish(req.OrderInstanceId, from),
-                    1 => Ledger.TryLockSeatAction(req.SeatNumber, from),
-                    4 => Ledger.TryLockSeatAction(req.SeatNumber, from),
+                    1 or 3 or 4 => Ledger.TryLockSeatAction(req.SeatNumber, from),
                     5 => Ledger.TryLockWasabi(from),
                     _ => true
                 };
@@ -155,41 +196,31 @@ public sealed class SushiBarSyncController
                     Approved = ok
                 }, DeliveryChannel.ReliableOrdered);
 
-                if (ok && req.ActionKind == 1)
-                    ApplyHostServeForSeat(req.SeatNumber);
+                if (ok && (req.ActionKind == 1 || req.ActionKind == 3))
+                    ApplyServeForSeat(req.SeatNumber, isDrink: req.ActionKind == 3);
                 break;
 
             case SushiActionResultPacket res when _session.Role == SessionRole.Client:
-                if (res.Approved && res.ActionKind == 1)
-                    ApplyClientServeForSeat(res.SeatNumber);
+                if (res.Approved && (res.ActionKind == 1 || res.ActionKind == 3))
+                    ApplyServeForSeat(res.SeatNumber, isDrink: res.ActionKind == 3);
                 break;
         }
     }
 
-    private void ApplyHostServeForSeat(int seatNumber)
+    private void ApplyServeForSeat(int seatNumber, bool isDrink)
     {
-        if (!Singleton<SushiBarManager>.hasInstance) return;
+        if (!Singleton<SushiBarManager>.hasInstance || Singleton<SushiBarManager>.Instance.dave == null) return;
+        var dave = Singleton<SushiBarManager>.Instance.dave;
         foreach (var c in UnityEngine.Object.FindObjectsByType<SushiBarCustomer>(FindObjectsSortMode.None))
         {
-            if (c != null && c.SeatNumber == seatNumber && Singleton<SushiBarManager>.Instance.dave != null)
+            if (c != null && c.SeatNumber == seatNumber)
             {
                 _applyingRemote = true;
-                try { c.Served(Singleton<SushiBarManager>.Instance.dave); }
-                finally { _applyingRemote = false; }
-                break;
-            }
-        }
-    }
-
-    private void ApplyClientServeForSeat(int seatNumber)
-    {
-        if (!Singleton<SushiBarManager>.hasInstance) return;
-        foreach (var c in UnityEngine.Object.FindObjectsByType<SushiBarCustomer>(FindObjectsSortMode.None))
-        {
-            if (c != null && c.SeatNumber == seatNumber && Singleton<SushiBarManager>.Instance.dave != null)
-            {
-                _applyingRemote = true;
-                try { c.Served(Singleton<SushiBarManager>.Instance.dave); }
+                try
+                {
+                    if (isDrink) c.ServedDrink(dave, null);
+                    else c.Served(dave);
+                }
                 finally { _applyingRemote = false; }
                 break;
             }
@@ -197,11 +228,42 @@ public sealed class SushiBarSyncController
     }
 }
 
+[HarmonyPatch(typeof(SushiBarManager), nameof(SushiBarManager.OnEventSushiBarOpened))]
+internal static class SushiBarOpenedSyncPatch
+{
+    private static void Postfix() => SushiBarSyncController.Instance?.NotifyHostShiftPhase(1);
+}
+
+[HarmonyPatch(typeof(SushiBarManager), nameof(SushiBarManager.OnEnterEveningLastSpurt))]
+internal static class SushiBarLastSpurtSyncPatch
+{
+    private static void Postfix() => SushiBarSyncController.Instance?.NotifyHostShiftPhase(2);
+}
+
+[HarmonyPatch(typeof(SushiBarManager), "OnFinishEveningTime")]
+internal static class SushiBarFinishSyncPatch
+{
+    private static void Postfix() => SushiBarSyncController.Instance?.NotifyHostShiftPhase(3);
+}
+
+[HarmonyPatch(typeof(SushiBarOrderQueue), nameof(SushiBarOrderQueue.AddOrder), new[] { typeof(int) })]
+internal static class SushiOrderQueueAddPatch
+{
+    private static void Postfix(int recipeID) => SushiBarSyncController.Instance?.OnOrderAddedToQueue(recipeID);
+}
+
 [HarmonyPatch(typeof(SushiBarCustomer), nameof(SushiBarCustomer.Served))]
 internal static class SushiCustomerServedPatch
 {
     private static bool Prefix(SushiBarCustomer __instance) =>
-        SushiBarSyncController.Instance?.OnCustomerServed(__instance) ?? true;
+        SushiBarSyncController.Instance?.OnCustomerServed(__instance, isDrink: false) ?? true;
+}
+
+[HarmonyPatch(typeof(SushiBarCustomer), nameof(SushiBarCustomer.ServedDrink))]
+internal static class SushiCustomerServedDrinkPatch
+{
+    private static bool Prefix(SushiBarCustomer __instance) =>
+        SushiBarSyncController.Instance?.OnCustomerServed(__instance, isDrink: true) ?? true;
 }
 
 [HarmonyPatch(typeof(SushiBarTable), nameof(SushiBarTable.Clean))]

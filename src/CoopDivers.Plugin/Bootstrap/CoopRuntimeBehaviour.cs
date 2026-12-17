@@ -273,6 +273,15 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
                 if (q.TryGetValue("text", out var msg)) Session.SendChat(Uri.UnescapeDataString(msg));
                 return (200, "{\"sent\":true}");
 
+            case "/sync-save":
+                SyncHostSaveToAllClients();
+                return (200, $"{{\"status\":\"{LiveTestBridge.EscapeJson(HubAndSaveSync.LastSaveSyncStatus)}\"}}");
+
+            case "/load-scene":
+                string targetScene = q.TryGetValue("name", out var sn) ? sn : SceneLoader.k_SceneName_Title;
+                bool ok = SceneSync.TryLoadScene(targetScene);
+                return (200, $"{{\"requested\":\"{LiveTestBridge.EscapeJson(targetScene)}\",\"ok\":{(ok ? "true" : "false")}}}");
+
             case "/ready":
                 bool val = !q.TryGetValue("value", out var vs) || !string.Equals(vs, "false", StringComparison.OrdinalIgnoreCase);
                 Session.SetLocalReady(val);
