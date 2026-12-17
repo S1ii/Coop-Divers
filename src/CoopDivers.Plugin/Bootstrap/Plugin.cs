@@ -40,16 +40,22 @@ public sealed class Plugin : BaseUnityPlugin
             typeof(HarpoonHookSyncPatch),
             typeof(HarpoonChangeStateSyncPatch),
             typeof(HarpoonFinishRecallSyncPatch),
-            typeof(HarpoonResetSyncPatch));
+            typeof(HarpoonResetSyncPatch),
+            typeof(PlayerCoopDownedInterceptPatch),
+            typeof(MeleeWeaponSwingSyncPatch));
         _patchRegistry.ApplyModule("World",
             typeof(PickupInteractSyncPatch),
             typeof(EscapePodSyncPatch),
             typeof(EscapeMirrorSyncPatch),
-            typeof(PuzzleSaveSyncPatch));
+            typeof(PuzzleSaveSyncPatch),
+            typeof(BreakableLootDieSyncPatch),
+            typeof(MiningSuccessSyncPatch));
         _patchRegistry.ApplyModule("Fish",
             typeof(FishAllocatorSeedPatch),
             typeof(FishDamageSyncPatch),
-            typeof(FishSetDeadForceSyncPatch));
+            typeof(FishSetDeadForceSyncPatch),
+            typeof(FishCapturedSyncPatch),
+            typeof(FishDisappearSyncPatch));
         _patchRegistry.ApplyModule("Boss.Classic",
             typeof(ClassicBossDamagePatch),
             typeof(ClassicBossDiePatch),
@@ -59,11 +65,14 @@ public sealed class Plugin : BaseUnityPlugin
             typeof(SushiBarLastSpurtSyncPatch),
             typeof(SushiBarFinishSyncPatch),
             typeof(SushiOrderQueueAddPatch),
+            typeof(SushiOrderQueueRemovePatch),
             typeof(SushiCustomerServedPatch),
             typeof(SushiCustomerServedDrinkPatch),
             typeof(SushiTableCleanPatch),
             typeof(SushiTableTrashSyncPatch),
-            typeof(SushiCustomerOrderSyncPatch));
+            typeof(SushiCustomerOrderSyncPatch),
+            typeof(SushiCustomerSpawnGuardPatch),
+            typeof(SushiWasabiRefillSyncPatch));
         _patchRegistry.ApplyModule("SaveAndEconomy",
             typeof(ClientSaveGameGuardPatch),
             typeof(ClientSaveAllGuardPatch),

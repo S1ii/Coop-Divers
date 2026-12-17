@@ -216,7 +216,7 @@ public sealed class LiveGameE2ETests
         Assert.True(h.GetProperty("ok").GetBoolean(), healthJson);
         Assert.True(h.GetProperty("silent").GetBoolean(), "Game must run silently off-screen!");
         Assert.Equal(0, h.GetProperty("failedPatchModules").GetInt32());
-        Assert.True(h.GetProperty("patchesBound").GetInt32() >= 64, $"Expected >=64 bound patches, got: {healthJson}");
+        Assert.True(h.GetProperty("patchesBound").GetInt32() >= 73, $"Expected >=73 bound patches, got: {healthJson}");
         Assert.True(h.GetProperty("saBossTypesDiscovered").GetInt32() >= 10, $"Expected >=10 SA bosses, got: {healthJson}");
 
         var patchesJson = await Http.GetStringAsync($"{baseUrl}/patches");
@@ -385,12 +385,29 @@ public sealed class LiveGameE2ETests
         await GetOkAsync($"{baseUrl}/skip-cutscene");
         await Task.Delay(400);
         await MirrorBotBesideLocalPlayerAsync(baseUrl, c1, c2, t0, offsetX: 2.2f, offsetY: 0.2f, fireVisualEffects: true);
+
+        // Also place BotDiverB 25m to the right so the off-screen teammate arrow indicator renders on-screen!
+        var diveMid = JsonDocument.Parse(await GetOkAsync($"{baseUrl}/player-info")).RootElement;
+        c2.SendTo(PeerId.Host, new DiverTransformPacket
+        {
+            PeerId = c2.LocalPeerId.Value,
+            SceneEpoch = 1,
+            SceneName = diveMid.GetProperty("scene").GetString() ?? "A01_01_01",
+            X = diveMid.GetProperty("x").GetSingle() + 25f,
+            Y = diveMid.GetProperty("y").GetSingle() - 3f,
+            Z = diveMid.GetProperty("z").GetSingle()
+        }, DeliveryChannel.Unreliable);
+        for (int k = 0; k < 5; k++) { double now = (DateTime.UtcNow - t0).TotalSeconds; c1.Update(now); c2.Update(now); await Task.Delay(30); }
+
         var afterDive = JsonDocument.Parse(await GetOkAsync($"{baseUrl}/player-info")).RootElement;
         Assert.True(afterDive.GetProperty("activeRemoteAvatars").GetInt32() >= 1, $"Remote avatar did not spawn in Blue Hole: {afterDive}");
         Assert.True(afterDive.GetProperty("timeScale").GetDouble() >= 0.99, "Time.timeScale frozen in Blue Hole!");
+        Assert.False(afterDive.GetProperty("isDead").GetBoolean(), $"Local Dave MUST be ALIVE in Blue Hole (not dead/GAME OVER!): {afterDive}");
+        Assert.False(afterDive.GetProperty("isDowned").GetBoolean(), $"Local Dave MUST NOT be downed on dive entry: {afterDive}");
+        Assert.True(afterDive.GetProperty("oxygen").GetDouble() > 50.0, $"Local Dave oxygen must be healthy (>50) in Blue Hole: {afterDive}");
         await CaptureAndVerifyScreenshotAsync(baseUrl, "04_bluehole_dive_coop.png", c1, c2, t0);
 
-        // 5. Enter Bancho Sushi Bar -> verify remote waiter side-by-side + no softlock!
+        // 5. Enter Bancho Sushi Bar -> open shift & verify remote waiter side-by-side + no softlock!
         await GetOkAsync($"{baseUrl}/go-sushibar");
         var sushiInfo = await WaitForSceneAsync(baseUrl, (sc, hasP) =>
             sc.Equals("DR_SushiBar", StringComparison.OrdinalIgnoreCase) && hasP, c1, c2, t0, 35.0);
@@ -404,6 +421,21 @@ public sealed class LiveGameE2ETests
         Assert.True(afterSushi.GetProperty("activeRemoteAvatars").GetInt32() >= 1, $"Remote waiter did not spawn in Sushi Bar: {afterSushi}");
         Assert.True(afterSushi.GetProperty("timeScale").GetDouble() >= 0.99, "Time.timeScale frozen in Sushi Bar!");
         await CaptureAndVerifyScreenshotAsync(baseUrl, "05_sushibar_coop.png", c1, c2, t0);
+
+        // 6. Visit Otto's Farm (DR_Farm) -> verify Hub multi-sprite remote avatar + zero freeze!
+        await GetOkAsync($"{baseUrl}/go-farm");
+        var farmInfo = await WaitForSceneAsync(baseUrl, (sc, hasP) =>
+            sc.Equals("DR_Farm", StringComparison.OrdinalIgnoreCase) && hasP, c1, c2, t0, 35.0);
+        Assert.True(farmInfo.GetProperty("scene").GetString()?.Equals("DR_Farm", StringComparison.OrdinalIgnoreCase) == true,
+            $"Farm did not load: {farmInfo}");
+        await Task.Delay(1500);
+        await GetOkAsync($"{baseUrl}/skip-cutscene");
+        await Task.Delay(500);
+        await MirrorBotBesideLocalPlayerAsync(baseUrl, c1, c2, t0, offsetX: -1.6f, offsetY: 0.0f, fireVisualEffects: false);
+        var afterFarm = JsonDocument.Parse(await GetOkAsync($"{baseUrl}/player-info")).RootElement;
+        Assert.True(afterFarm.GetProperty("activeRemoteAvatars").GetInt32() >= 1, $"Remote avatar did not spawn on Farm: {afterFarm}");
+        Assert.True(afterFarm.GetProperty("timeScale").GetDouble() >= 0.99, "Time.timeScale frozen on Farm!");
+        await CaptureAndVerifyScreenshotAsync(baseUrl, "06_farm_coop.png", c1, c2, t0);
 
         await Http.GetStringAsync($"{baseUrl}/stop");
     }

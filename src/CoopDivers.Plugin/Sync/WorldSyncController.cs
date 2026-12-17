@@ -23,6 +23,8 @@ public sealed class WorldSyncController
     private CoopSession? _session;
     private readonly Dictionary<uint, PickupInstanceItem> _trackedPickups = new();
     private readonly Dictionary<uint, PuzzleStateSaveObject> _trackedPuzzles = new();
+    private readonly Dictionary<uint, BreakableLootObject> _trackedBreakables = new();
+    private readonly Dictionary<uint, InteractionGimmick_Mining> _trackedMining = new();
     private bool _applyingRemote;
 
     public WorldInteractionLedger Ledger { get; } = new();
@@ -39,6 +41,8 @@ public sealed class WorldSyncController
         Ledger.Reset();
         _trackedPickups.Clear();
         _trackedPuzzles.Clear();
+        _trackedBreakables.Clear();
+        _trackedMining.Clear();
     }
 
     public void OnSceneReset()
@@ -46,6 +50,8 @@ public sealed class WorldSyncController
         Ledger.Reset();
         _trackedPickups.Clear();
         _trackedPuzzles.Clear();
+        _trackedBreakables.Clear();
+        _trackedMining.Clear();
     }
 
     public void OnPeerLeft(PeerId peer) => Ledger.ReleaseAllForPeer(peer);
@@ -121,6 +127,42 @@ public sealed class WorldSyncController
             _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
     }
 
+    public void NotifyBreakableDestroyed(BreakableLootObject obj)
+    {
+        if (_applyingRemote || _session == null || !_session.IsConnected || obj == null) return;
+        uint id = ComputeObjectId(obj);
+        _trackedBreakables[id] = obj;
+        var pkt = new WorldObjectStatePacket
+        {
+            SceneEpoch = _session.SceneEpoch,
+            ObjectId = id,
+            StateValue = 2,
+            Active = false
+        };
+        if (_session.Role == SessionRole.Host)
+            _session.BroadcastAll(pkt, DeliveryChannel.ReliableOrdered);
+        else
+            _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
+    }
+
+    public void NotifyMiningCompleted(InteractionGimmick_Mining node)
+    {
+        if (_applyingRemote || _session == null || !_session.IsConnected || node == null) return;
+        uint id = ComputeObjectId(node);
+        _trackedMining[id] = node;
+        var pkt = new WorldObjectStatePacket
+        {
+            SceneEpoch = _session.SceneEpoch,
+            ObjectId = id,
+            StateValue = 3,
+            Active = false
+        };
+        if (_session.Role == SessionRole.Host)
+            _session.BroadcastAll(pkt, DeliveryChannel.ReliableOrdered);
+        else
+            _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
+    }
+
     public void NotifyEscapeTriggered(string kind, Component comp)
     {
         if (_session == null || !_session.IsConnected) return;
@@ -189,7 +231,49 @@ public sealed class WorldSyncController
             case WorldObjectStatePacket st:
                 if (_session.Role == SessionRole.Host)
                     _session.BroadcastExcept(from, st, DeliveryChannel.ReliableOrdered);
-                if (_trackedPuzzles.TryGetValue(st.ObjectId, out var p) && p != null)
+                if (st.StateValue == 2)
+                {
+                    if (!_trackedBreakables.TryGetValue(st.ObjectId, out var brk) || brk == null)
+                    {
+                        foreach (var cand in UnityEngine.Object.FindObjectsByType<BreakableLootObject>(FindObjectsSortMode.None))
+                        {
+                            if (cand != null && ComputeObjectId(cand) == st.ObjectId)
+                            {
+                                brk = cand;
+                                _trackedBreakables[st.ObjectId] = cand;
+                                break;
+                            }
+                        }
+                    }
+                    if (brk != null)
+                    {
+                        _applyingRemote = true;
+                        try { brk.OnDie(); }
+                        finally { _applyingRemote = false; }
+                    }
+                }
+                else if (st.StateValue == 3)
+                {
+                    if (!_trackedMining.TryGetValue(st.ObjectId, out var mn) || mn == null)
+                    {
+                        foreach (var cand in UnityEngine.Object.FindObjectsByType<InteractionGimmick_Mining>(FindObjectsSortMode.None))
+                        {
+                            if (cand != null && ComputeObjectId(cand) == st.ObjectId)
+                            {
+                                mn = cand;
+                                _trackedMining[st.ObjectId] = cand;
+                                break;
+                            }
+                        }
+                    }
+                    if (mn != null)
+                    {
+                        _applyingRemote = true;
+                        try { mn.OnDie(); }
+                        finally { _applyingRemote = false; }
+                    }
+                }
+                else if (_trackedPuzzles.TryGetValue(st.ObjectId, out var p) && p != null)
                 {
                     _applyingRemote = true;
                     try { p.Save(st.StateValue != 0); }
@@ -226,4 +310,18 @@ internal static class PuzzleSaveSyncPatch
 {
     private static void Postfix(PuzzleStateSaveObject __instance, bool solve) =>
         WorldSyncController.Instance?.NotifyPuzzleSaved(__instance, solve);
+}
+
+[HarmonyPatch(typeof(BreakableLootObject), nameof(BreakableLootObject.OnDie))]
+internal static class BreakableLootDieSyncPatch
+{
+    private static void Postfix(BreakableLootObject __instance) =>
+        WorldSyncController.Instance?.NotifyBreakableDestroyed(__instance);
+}
+
+[HarmonyPatch(typeof(InteractionGimmick_Mining), nameof(InteractionGimmick_Mining.OnSuccess))]
+internal static class MiningSuccessSyncPatch
+{
+    private static void Postfix(InteractionGimmick_Mining __instance) =>
+        WorldSyncController.Instance?.NotifyMiningCompleted(__instance);
 }

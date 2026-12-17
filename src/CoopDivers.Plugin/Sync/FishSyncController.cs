@@ -23,10 +23,15 @@ public sealed class FishSyncController
     private sealed class ClientFishTarget
     {
         public FishAISystem Fish = null!;
+        public SpriteRenderer? Renderer;
+        public Rigidbody2D? Body;
         public Vector3 TargetPos;
         public float TargetRot;
         public bool FlipX;
         public bool IsDead;
+        public bool IsCorpse;
+        public bool IsSleep;
+        public bool IsCaptured;
     }
 
     private readonly ManualLogSource _log;
@@ -138,6 +143,8 @@ public sealed class FishSyncController
                     _clientFish[id] = new ClientFishTarget
                     {
                         Fish = f,
+                        Renderer = f.GetComponentInChildren<SpriteRenderer>(),
+                        Body = f.GetComponent<Rigidbody2D>(),
                         TargetPos = f.transform.position,
                         TargetRot = f.transform.eulerAngles.z
                     };
@@ -163,8 +170,10 @@ public sealed class FishSyncController
             var rb = f.GetComponent<Rigidbody2D>();
             var sr = f.GetComponentInChildren<SpriteRenderer>();
             byte flags = 0;
+            if (hp <= 0f || f.IsDead()) flags |= 1;
             if (f.IsCorpseRP != null && f.IsCorpseRP.Value) flags |= 2;
-            if (hp <= 0f) flags |= 1;
+            if (f.IsSleep) flags |= 4;
+            if (f.IsFishCaptured) flags |= 8;
 
             ushort hookedBy = Ledger.TryGet(kv.Key, out var rec) ? rec.HookedBy.Value : (ushort)0;
 
@@ -202,11 +211,24 @@ public sealed class FishSyncController
         foreach (var target in _clientFish.Values)
         {
             if (target.Fish == null || !target.Fish.gameObject.activeInHierarchy) continue;
+
+            // Suppress local Client AI drift so fish match Host's authoritative trajectory cleanly
+            if (target.Body != null)
+                target.Body.linearVelocity = Vector2.zero;
+
             var pos = target.Fish.transform.position;
             if ((pos - target.TargetPos).sqrMagnitude > 100f)
                 target.Fish.transform.position = target.TargetPos;
             else
-                target.Fish.transform.position = Vector3.Lerp(pos, target.TargetPos, Mathf.Clamp01(dt * 14f));
+                target.Fish.transform.position = Vector3.Lerp(pos, target.TargetPos, Mathf.Clamp01(dt * 15f));
+
+            var targetRotQ = Quaternion.Euler(0f, 0f, target.TargetRot);
+            target.Fish.transform.rotation = Quaternion.Slerp(target.Fish.transform.rotation, targetRotQ, Mathf.Clamp01(dt * 15f));
+            if (target.Renderer != null)
+                target.Renderer.flipX = target.FlipX;
+
+            if (target.Fish.IsFishSleeped != target.IsSleep)
+                target.Fish.IsFishSleeped = target.IsSleep;
         }
     }
 
@@ -274,6 +296,21 @@ public sealed class FishSyncController
                         ct.TargetRot = e.RotationDeg;
                         ct.FlipX = e.FlipX;
                         ct.IsDead = (e.Flags & 1) != 0;
+                        ct.IsCorpse = (e.Flags & 2) != 0;
+                        ct.IsSleep = (e.Flags & 4) != 0;
+                        bool captured = (e.Flags & 8) != 0;
+                        if (captured != ct.IsCaptured)
+                        {
+                            ct.IsCaptured = captured;
+                            _applyingRemote = true;
+                            try
+                            {
+                                if (captured) ct.Fish.EnableCapturedState();
+                                else ct.Fish.DisableCapturedState();
+                            }
+                            catch { }
+                            finally { _applyingRemote = false; }
+                        }
                     }
                 }
                 break;
@@ -285,6 +322,7 @@ public sealed class FishSyncController
                     try
                     {
                         if (lc.EventKind == 0) cf.Fish.SetDeadForce();
+                        else if (lc.EventKind == 1) cf.Fish.EnableCapturedState();
                         else if (lc.EventKind == 3) cf.Fish.DestroySelf();
                     }
                     finally { _applyingRemote = false; }
@@ -329,7 +367,7 @@ public sealed class FishSyncController
         }
     }
 
-    public void NotifyHostFishDied(FishAISystem fish)
+    public void NotifyHostFishLifecycle(FishAISystem fish, byte eventKind)
     {
         if (_applyingRemote || _session == null || _session.Role != SessionRole.Host || !_session.IsConnected || fish == null)
             return;
@@ -338,10 +376,12 @@ public sealed class FishSyncController
         {
             SceneEpoch = _session.SceneEpoch,
             FishId = id,
-            EventKind = 0,
+            EventKind = eventKind,
             ActorPeerId = PeerId.Host.Value
         }, DeliveryChannel.ReliableOrdered);
     }
+
+    public void NotifyHostFishDied(FishAISystem fish) => NotifyHostFishLifecycle(fish, 0);
 
     private static float ReadFishHp(FishAISystem f, out float maxHp)
     {
@@ -377,4 +417,18 @@ internal static class FishSetDeadForceSyncPatch
 {
     private static void Postfix(FishAISystem __instance) =>
         FishSyncController.Instance?.NotifyHostFishDied(__instance);
+}
+
+[HarmonyPatch(typeof(FishAISystem), nameof(FishAISystem.EnableCapturedState))]
+internal static class FishCapturedSyncPatch
+{
+    private static void Postfix(FishAISystem __instance) =>
+        FishSyncController.Instance?.NotifyHostFishLifecycle(__instance, 1);
+}
+
+[HarmonyPatch(typeof(FishAISystem), nameof(FishAISystem.DeadAndDisappear))]
+internal static class FishDisappearSyncPatch
+{
+    private static void Postfix(FishAISystem __instance) =>
+        FishSyncController.Instance?.NotifyHostFishLifecycle(__instance, 3);
 }

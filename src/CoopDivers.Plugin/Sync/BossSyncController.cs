@@ -34,6 +34,9 @@ public sealed class BossSyncController
         public MethodInfo? OnDieMethod;
         public bool ScaledApplied;
         public Vector3 TargetPos;
+        public float TargetRot;
+        public Animator? Animator;
+        public int LastSyncedStateHash;
     }
 
     private readonly ManualLogSource _log;
@@ -111,6 +114,7 @@ public sealed class BossSyncController
             {
                 if (tb.Component == null) continue;
                 tb.Component.transform.position = Vector3.Lerp(tb.Component.transform.position, tb.TargetPos, Mathf.Clamp01(dt * 12f));
+                tb.Component.transform.rotation = Quaternion.Slerp(tb.Component.transform.rotation, Quaternion.Euler(0f, 0f, tb.TargetRot), Mathf.Clamp01(dt * 12f));
             }
         }
     }
@@ -141,7 +145,9 @@ public sealed class BossSyncController
             MaxHpField = FindFieldInHierarchy(type, "_maxHp"),
             OnTakeDamageMethod = type.GetMethod("OnTakeDamage", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, new[] { typeof(AttackData), typeof(DefenseData) }, null),
             OnDieMethod = type.GetMethod("OnDie", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null),
-            TargetPos = comp.transform.position
+            TargetPos = comp.transform.position,
+            TargetRot = comp.transform.eulerAngles.z,
+            Animator = comp.GetComponentInChildren<Animator>()
         };
 
         // Apply multiplayer HP scaling on Host
@@ -249,6 +255,17 @@ public sealed class BossSyncController
                 if (_bosses.TryGetValue(snap.BossId, out var cb) && cb.Component != null)
                 {
                     cb.TargetPos = new Vector3(snap.X, snap.Y, cb.Component.transform.position.z);
+                    cb.TargetRot = snap.RotationDeg;
+                    if (snap.StateHash != 0 && cb.Animator != null && cb.Animator.isActiveAndEnabled && snap.StateHash != cb.LastSyncedStateHash)
+                    {
+                        cb.LastSyncedStateHash = snap.StateHash;
+                        try
+                        {
+                            if (cb.Animator.HasState(0, snap.StateHash))
+                                cb.Animator.CrossFade(snap.StateHash, 0.08f, 0);
+                        }
+                        catch { }
+                    }
                     _applyingRemote = true;
                     try { WriteHp(cb, snap.Hp, snap.MaxHp); }
                     finally { _applyingRemote = false; }

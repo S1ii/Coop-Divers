@@ -149,6 +149,55 @@ public sealed class SushiBarSyncController
         return false;
     }
 
+    public bool AllowClientRandomCustomerSpawn()
+    {
+        if (_applyingRemote || _session == null || !_session.IsConnected || _session.Role == SessionRole.Host)
+            return true;
+        // Clients spawn Host's exact customers at Host's exact seats via ForceVisitCustomer()
+        return false;
+    }
+
+    public void OnWasabiRefilled()
+    {
+        if (_applyingRemote || _session == null || !_session.IsConnected) return;
+        if (_session.Role == SessionRole.Host)
+        {
+            _session.BroadcastAll(new SushiActionResultPacket
+            {
+                ActorPeerId = PeerId.Host.Value,
+                ActionKind = 5,
+                Approved = true
+            }, DeliveryChannel.ReliableOrdered);
+        }
+        else
+        {
+            _session.SendTo(PeerId.Host, new SushiActionRequestPacket { ActionKind = 5 }, DeliveryChannel.ReliableOrdered);
+        }
+    }
+
+    public void OnOrderRemovedFromQueue(int recipeId)
+    {
+        if (_applyingRemote || _session == null || !_session.IsConnected || recipeId <= 0) return;
+        if (_session.Role == SessionRole.Host)
+        {
+            _session.BroadcastAll(new SushiActionResultPacket
+            {
+                ActorPeerId = PeerId.Host.Value,
+                ActionKind = 0,
+                OrderInstanceId = (uint)recipeId,
+                Approved = true
+            }, DeliveryChannel.ReliableOrdered);
+        }
+        else
+        {
+            _session.SendTo(PeerId.Host, new SushiActionRequestPacket
+            {
+                ActionKind = 0,
+                OrderInstanceId = (uint)recipeId
+            }, DeliveryChannel.ReliableOrdered);
+        }
+    }
+
     public void OnTableTrashChanged(SushiBarTable table, bool enable)
     {
         if (_applyingRemote || _session == null || !_session.IsConnected || _session.Role != SessionRole.Host || table == null)
@@ -204,6 +253,16 @@ public sealed class SushiBarSyncController
             case SushiShiftStatePacket shift when _session.Role == SessionRole.Client:
                 _shiftPhase = shift.Phase;
                 Ledger.WasabiAmount = shift.WasabiAmount;
+                try
+                {
+                    if (SushiBarContext.Operation != null && shift.WasabiAmount >= 0)
+                        SushiBarContext.Operation.UpdateWasabiCount(SushiBar.Place.Main, Mathf.RoundToInt(shift.WasabiAmount));
+                }
+                catch { }
+                break;
+
+            case SushiCustomerBatchPacket batch when _session.Role == SessionRole.Client:
+                ApplyClientCustomerBatch(batch);
                 break;
 
             case SushiActionRequestPacket req when _session.Role == SessionRole.Host:
@@ -227,6 +286,8 @@ public sealed class SushiBarSyncController
                     ApplyServeForSeat(req.SeatNumber, isDrink: req.ActionKind == 3);
                 else if (ok && req.ActionKind == 4)
                     ApplyTableState(req.SeatNumber, trashEnable: false);
+                else if (ok && req.ActionKind == 5)
+                    ApplyWasabiRefill();
                 break;
 
             case SushiActionResultPacket res when _session.Role == SessionRole.Client:
@@ -234,8 +295,40 @@ public sealed class SushiBarSyncController
                     ApplyServeForSeat(res.SeatNumber, isDrink: res.ActionKind == 3);
                 else if (res.Approved && (res.ActionKind == 4 || res.ActionKind == 6))
                     ApplyTableState(res.SeatNumber, trashEnable: res.ActionKind == 6);
+                else if (res.Approved && res.ActionKind == 5)
+                    ApplyWasabiRefill();
                 break;
         }
+    }
+
+    private void ApplyClientCustomerBatch(SushiCustomerBatchPacket batch)
+    {
+        if (!Singleton<SushiBarCustomerManager>.hasInstance || batch.Seats == null) return;
+        var mgr = Singleton<SushiBarCustomerManager>.Instance;
+        _applyingRemote = true;
+        try
+        {
+            foreach (var s in batch.Seats)
+            {
+                if (s.SeatNumber < 0 || s.CustomerTid <= 0) continue;
+                var existing = mgr.GetVisitCustomer(s.SeatNumber, SushiBar.Place.Main);
+                if (existing == null)
+                    mgr.ForceVisitCustomer(s.CustomerTid, s.SeatNumber);
+            }
+        }
+        catch { }
+        finally { _applyingRemote = false; }
+    }
+
+    private void ApplyWasabiRefill()
+    {
+        _applyingRemote = true;
+        try
+        {
+            SushiBarContext.Operation?.WasabiGraters(SushiBar.Place.Main)?.RefillWasabi();
+        }
+        catch { }
+        finally { _applyingRemote = false; }
     }
 
     private void ApplyTableState(int seatId, bool trashEnable)
@@ -334,4 +427,27 @@ internal static class SushiCustomerOrderSyncPatch
 {
     private static void Postfix(SushiBarCustomer __instance, int recipeID) =>
         SushiBarSyncController.Instance?.OnCustomerOrdered(__instance, recipeID);
+}
+
+[HarmonyPatch(typeof(SushiBarCustomerManager), nameof(SushiBarCustomerManager.StartVisitCustomer))]
+internal static class SushiCustomerSpawnGuardPatch
+{
+    private static bool Prefix() =>
+        SushiBarSyncController.Instance?.AllowClientRandomCustomerSpawn() ?? true;
+}
+
+[HarmonyPatch(typeof(SushiBarOrderQueue), nameof(SushiBarOrderQueue.RemoveWaitOrder))]
+internal static class SushiOrderQueueRemovePatch
+{
+    private static void Postfix(int recipeID, bool __result)
+    {
+        if (__result) SushiBarSyncController.Instance?.OnOrderRemovedFromQueue(recipeID);
+    }
+}
+
+[HarmonyPatch(typeof(SushiBarContext.WasabiGratersData), nameof(SushiBarContext.WasabiGratersData.RefillWasabi))]
+internal static class SushiWasabiRefillSyncPatch
+{
+    private static void Postfix() =>
+        SushiBarSyncController.Instance?.OnWasabiRefilled();
 }

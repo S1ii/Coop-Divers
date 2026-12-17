@@ -150,6 +150,14 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
                 Reason = "DropInSync"
             }, DeliveryChannel.ReliableOrdered);
 
+            if (SingletonNoMono<DayManager>.hasInstance)
+            {
+                Session.SendTo(info.PeerId, new DayStateSyncPacket
+                {
+                    DayTimeState = (int)SingletonNoMono<DayManager>.Instance.CurrentTimeState
+                }, DeliveryChannel.ReliableOrdered);
+            }
+
             if (SceneSync.Roadmap.OrderedLayers.Count > 0)
             {
                 var list = new List<int>(SceneSync.Roadmap.OrderedLayers);
@@ -158,6 +166,23 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
                     SceneEpoch = Session.SceneEpoch,
                     LayerSceneTids = list.ToArray(),
                     FishSpawnSeed = SceneSync.Roadmap.FishSpawnSeed
+                }, DeliveryChannel.ReliableOrdered);
+            }
+
+            // If Host is already inside an active gameplay scene, auto-sync save + pull Client into the scene!
+            var curScene = SceneManager.GetActiveScene().name ?? string.Empty;
+            if (!string.IsNullOrEmpty(curScene) &&
+                curScene.IndexOf("Title", StringComparison.OrdinalIgnoreCase) < 0 &&
+                curScene != "DR_Start" &&
+                curScene != "DR_Logo")
+            {
+                HubAndSaveSync.SendHostSaveBundleToPeer(info.PeerId);
+                Session.SendTo(info.PeerId, new SceneTransitionPacket
+                {
+                    SceneEpoch = Session.SceneEpoch,
+                    SceneName = curScene,
+                    TransitionType = (int)SceneTransitionType.FadeOutIn,
+                    RandomSeed = SceneSync.Roadmap.FishSpawnSeed
                 }, DeliveryChannel.ReliableOrdered);
             }
         }
@@ -183,7 +208,7 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
             case SceneTransitionPacket or SceneLoadedPacket or MapRoadmapPacket or AdditiveLayersPacket:
                 SceneSync.HandlePacket(from, pkt);
                 break;
-            case DiverTransformPacket or DiverVisualPacket or DiverVitalsPacket or DiverWeaponActionPacket or DiverHarpoonEventPacket or DiverReviveEventPacket or DiverLootEventPacket:
+            case DiverTransformPacket or DiverVisualPacket or DiverVitalsPacket or DiverWeaponActionPacket or DiverHarpoonEventPacket or DiverReviveEventPacket:
                 DiverSync.HandlePacket(from, pkt);
                 break;
             case WorldInteractionRequestPacket or WorldInteractionResultPacket or WorldObjectStatePacket:
@@ -198,7 +223,7 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
             case SushiShiftStatePacket or SushiCustomerBatchPacket or SushiOrderQueuePacket or SushiActionRequestPacket or SushiActionResultPacket:
                 SushiSync.HandlePacket(from, pkt);
                 break;
-            case SaveChunkPacket or SaveAckPacket or EconomyDeltaPacket or IngredientsDeltaPacket:
+            case SaveChunkPacket or SaveAckPacket or EconomyDeltaPacket or IngredientsDeltaPacket or DiverLootEventPacket:
                 HubAndSaveSync.HandlePacket(from, pkt);
                 break;
             case StoryEventPacket or DialogueSyncPacket or DialogueChoicePacket or MissionSyncPacket or TimelineSyncPacket or DayStateSyncPacket:
@@ -321,6 +346,12 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
             case "/go-sushibar":
                 return HandleEnterSushiBar();
 
+            case "/go-farm":
+                return HandleEnterFarm();
+
+            case "/open-sushibar":
+                return HandleOpenSushiBarShift();
+
             case "/skip-cutscene":
                 return HandleSkipCutsceneOrEntry();
 
@@ -347,17 +378,37 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
                 }
                 lsb.Append("]");
                 bool saveLoaded = Singleton<DR.Save.SaveSystem>.hasInstance && Singleton<DR.Save.SaveSystem>.Instance.IsLoadFinished;
+                float oxy = 0f, maxOxy = 0f;
+                bool isDead = false;
+                if (Singleton<InGameManager>.hasInstance && Singleton<InGameManager>.Instance.playerCharacter != null)
+                {
+                    var pc = Singleton<InGameManager>.Instance.playerCharacter;
+                    isDead = pc.IsRealDead();
+                    if (pc.BreathHandler != null && pc.BreathHandler.MaxHP > 1f)
+                    {
+                        maxOxy = pc.BreathHandler.MaxHP;
+                        oxy = pc.BreathHandler.HP;
+                    }
+                }
+                int sushiCustomers = Singleton<SushiBarManager>.hasInstance
+                    ? UnityEngine.Object.FindObjectsByType<SushiBar.Customer.SushiBarCustomer>(FindObjectsSortMode.None).Length
+                    : 0;
                 return (200,
                     $"{{\"scene\":\"{LiveTestBridge.EscapeJson(SceneManager.GetActiveScene().name)}\"," +
                     $"\"hasPlayer\":{(DiverSync.HasLocalPlayer ? "true" : "false")}," +
                     $"\"isSceneLoading\":{(SceneLoader.IsSceneLoading ? "true" : "false")}," +
                     $"\"isSaveLoaded\":{(saveLoaded ? "true" : "false")}," +
+                    $"\"isDead\":{(isDead ? "true" : "false")}," +
+                    $"\"isDowned\":{(DiverSync.IsLocalDowned ? "true" : "false")}," +
+                    $"\"oxygen\":{oxy.ToString("F1", CultureInfo.InvariantCulture)}," +
+                    $"\"maxOxygen\":{maxOxy.ToString("F1", CultureInfo.InvariantCulture)}," +
                     $"\"x\":{lp.x.ToString("F3", CultureInfo.InvariantCulture)}," +
                     $"\"y\":{lp.y.ToString("F3", CultureInfo.InvariantCulture)}," +
                     $"\"z\":{lp.z.ToString("F3", CultureInfo.InvariantCulture)}," +
                     $"\"activeRemoteAvatars\":{DiverSync.ActiveRemoteAvatars}," +
                     $"\"fishCount\":{FishSync.TrackedFishCount}," +
                     $"\"bossCount\":{BossSync.TrackedBossCount}," +
+                    $"\"sushiCustomers\":{sushiCustomers}," +
                     $"\"timeScale\":{Time.timeScale.ToString("F2", CultureInfo.InvariantCulture)}," +
                     $"\"layers\":{lsb}}}");
 
@@ -541,6 +592,42 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
         catch (Exception ex)
         {
             _log.LogError($"[Bridge] /go-sushibar exception: {ex}");
+            return (500, $"{{\"ok\":false,\"error\":\"{LiveTestBridge.EscapeJson(ex.ToString())}\"}}");
+        }
+    }
+
+    private (int Code, string Json) HandleEnterFarm()
+    {
+        try
+        {
+            var loader = Singleton<GlobalSceneLoader>.hasInstance
+                ? Singleton<GlobalSceneLoader>.Instance.sceneLoader
+                : UnityEngine.Object.FindFirstObjectByType<SceneLoader>();
+            if (loader == null) return (404, "{\"ok\":false,\"error\":\"SceneLoader not found\"}");
+            loader.GoToFarm(SceneTransitionType.FadeOutIn);
+            return (200, "{\"ok\":true,\"via\":\"SceneLoader.GoToFarm\"}");
+        }
+        catch (Exception ex)
+        {
+            _log.LogError($"[Bridge] /go-farm exception: {ex}");
+            return (500, $"{{\"ok\":false,\"error\":\"{LiveTestBridge.EscapeJson(ex.ToString())}\"}}");
+        }
+    }
+
+    private (int Code, string Json) HandleOpenSushiBarShift()
+    {
+        try
+        {
+            if (!Singleton<SushiBarManager>.hasInstance)
+                return (404, "{\"ok\":false,\"error\":\"SushiBarManager not active\"}");
+            if (SingletonNoMono<DayManager>.hasInstance && !SingletonNoMono<DayManager>.Instance.IsEvening)
+                SingletonNoMono<DayManager>.Instance.SetTimeState(DayTimeState.Evening);
+            Singleton<SushiBarManager>.Instance.OnEventSushiBarOpened();
+            return (200, "{\"ok\":true,\"via\":\"SushiBarManager.OnEventSushiBarOpened\"}");
+        }
+        catch (Exception ex)
+        {
+            _log.LogError($"[Bridge] /open-sushibar exception: {ex}");
             return (500, $"{{\"ok\":false,\"error\":\"{LiveTestBridge.EscapeJson(ex.ToString())}\"}}");
         }
     }

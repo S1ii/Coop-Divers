@@ -24,6 +24,8 @@ public sealed class LobbyMenuUI
     private string _chatInput = string.Empty;
     private Vector2 _chatScroll;
     private Vector2 _diagScroll;
+    private int _seenChatCount;
+    private double _lastChatToastTime = -100.0;
 
     private GUIStyle? _windowStyle;
     private GUIStyle? _boxStyle;
@@ -145,7 +147,12 @@ public sealed class LobbyMenuUI
         {
             DrawCompactPill(onTitle);
             if (_runtime.Session.IsConnected)
+            {
                 DrawPartyHud();
+                DrawOffscreenTeammateIndicators();
+                DrawDownedBanner();
+                DrawLiveChatToast();
+            }
             return;
         }
 
@@ -153,7 +160,73 @@ public sealed class LobbyMenuUI
 
         // On gameplay scenes keep the compact bottom-left Party HUD; on Title skip duplicating roster while Lobby window is open
         if (_runtime.Session.IsConnected && !onTitle)
+        {
             DrawPartyHud();
+            DrawOffscreenTeammateIndicators();
+            DrawDownedBanner();
+        }
+    }
+
+    private void DrawOffscreenTeammateIndicators()
+    {
+        if (!Singleton<InGameManager>.hasInstance || Camera.main == null) return;
+        var cam = Camera.main;
+        var localPos = _runtime.DiverSync.LastLocalPosition;
+        var localId = _runtime.Session.LocalPeerId;
+
+        foreach (var kv in _runtime.DiverSync.Ledger.Divers)
+        {
+            if (kv.Key == localId || kv.Value.IsDead) continue;
+            if (kv.Value.SceneName.StartsWith("DR_", StringComparison.OrdinalIgnoreCase)) continue;
+
+            var worldPos = new Vector3(kv.Value.X, kv.Value.Y, localPos.z);
+            var sp = cam.WorldToScreenPoint(worldPos);
+            bool onScreen = sp.z > 0f && sp.x >= 24f && sp.x <= Screen.width - 24f && sp.y >= 24f && sp.y <= Screen.height - 24f;
+            if (onScreen) continue;
+
+            float guiX = Mathf.Clamp(sp.x, 75f, Screen.width - 145f);
+            float guiY = Mathf.Clamp(Screen.height - sp.y, 55f, Screen.height - 45f);
+            float dist = Vector2.Distance(new Vector2(localPos.x, localPos.y), new Vector2(kv.Value.X, kv.Value.Y));
+            string arrow = sp.x < 24f ? "◀ " : (sp.x > Screen.width - 24f ? " ▶" : (sp.y < 24f ? "▼ " : "▲ "));
+            string name = _runtime.Session.Peers.TryGetValue(kv.Key, out var pi) ? pi.Name : $"Peer#{kv.Key.Value}";
+            string tag = kv.Value.IsDowned ? $"<color=#FF5555>{arrow}{name} DOWN! {dist:F0}m</color>" : $"<color=#5CE1FF>{arrow}{name} {dist:F0}m</color>";
+            var r = new Rect(guiX - 70f, guiY - 14f, 150f, 26f);
+            GUI.Box(r, string.Empty, _boxStyle);
+            GUI.Label(new Rect(r.x + 6f, r.y + 3f, r.width - 12f, 22f), tag, _labelStyle);
+        }
+    }
+
+    private void DrawDownedBanner()
+    {
+        if (!_runtime.DiverSync.IsLocalDowned) return;
+        var r = new Rect((Screen.width - 460f) * 0.5f, 18f, 460f, 52f);
+        GUI.Box(r, string.Empty, _boxStyle);
+        GUI.Label(new Rect(r.x + 12f, r.y + 6f, r.width - 24f, 42f),
+            $"<b><color=#FF5555>OUT OF OXYGEN — DOWNED!</color></b>\nTeammate can swim close to revive you ({_runtime.DiverSync.LocalDownedTimeRemaining:F0}s)",
+            _labelStyle);
+    }
+
+    private void DrawLiveChatToast()
+    {
+        var log = _runtime.Session.ChatHistory;
+        double now = Time.unscaledTimeAsDouble;
+        if (log.Count > _seenChatCount)
+        {
+            _seenChatCount = log.Count;
+            _lastChatToastTime = now;
+        }
+        if (log.Count == 0 || now - _lastChatToastTime > 8.0) return;
+
+        int shown = 0;
+        float baseY = Screen.height - (30 + _runtime.Session.Peers.Count * 22) - 40f;
+        for (int i = log.Count - 1; i >= 0 && shown < 2; i--)
+        {
+            var (sender, text) = log[i];
+            var r = new Rect(14f, baseY - shown * 24f, 345f, 22f);
+            GUI.Box(r, string.Empty, _boxStyle);
+            GUI.Label(new Rect(r.x + 8f, r.y + 2f, r.width - 16f, 20f), $"<b><color=#5CE1FF>{sender}:</color></b> {text}", _labelStyle);
+            shown++;
+        }
     }
 
     private void DrawCompactPill(bool onTitle)
@@ -173,11 +246,13 @@ public sealed class LobbyMenuUI
         if (peers.Count <= 1) return;
 
         float h = 30 + peers.Count * 22;
-        // Positioned at bottom-left so it never collides with top-right DLC banners or oxygen/weapon HUDs
-        var box = new Rect(14, Screen.height - h - 14, 345, h);
+        bool inDive = Singleton<InGameManager>.hasInstance;
+        // In Blue Hole, place Party HUD top-left under the [F8] pill so it never touches the bottom-left Oxygen/Depth gauge!
+        // On Boat / Sushi Bar / Farm, keep bottom-left (clear of top-left Gold counter & bottom-center Sushi menu).
+        float boxY = inDive ? 50f : Screen.height - h - 14f;
+        var box = new Rect(14, boxY, 345, h);
         GUI.Box(box, "Co-op Party", _boxStyle);
         float y = box.y + 26;
-        bool inDive = Singleton<InGameManager>.hasInstance;
         foreach (var p in peers.Values)
         {
             string tag = p.IsHost ? "<color=#FFD95A>[H]</color>" : "<color=#5CE1FF>[C]</color>";

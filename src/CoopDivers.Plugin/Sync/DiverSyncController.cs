@@ -50,6 +50,7 @@ public sealed class DiverSyncController
         public bool HasVisualLayers;
         public DiverSpriteLayer[] PendingLayers = Array.Empty<DiverSpriteLayer>();
         public TextMesh Label = null!;
+        public TextMesh LabelShadow = null!;
         public BoxCollider2D Hitbox = null!;
         public LineRenderer HarpoonLine = null!;
         public LineRenderer BulletTracer = null!;
@@ -73,13 +74,19 @@ public sealed class DiverSyncController
     private double _lastSpriteCatalogRefresh = -10.0;
     private string _lastOxygenScene = string.Empty;
     private bool _hasSeenPositiveOxygenInScene;
-    private const float ReviveRange = 3.0f;
+    private bool _localDowned;
+    private float _localDownedTimer;
+    private bool _allowingFinalWipe;
+    private const float ReviveRange = 3.5f;
     private const float ReviveRatePerSecond = 0.4f;
+    private const float DownedBleedOutSeconds = 30f;
 
     public DiverLedger Ledger { get; } = new();
     public Vector3 LastLocalPosition { get; private set; }
     public bool HasLocalPlayer { get; private set; }
     public int ActiveRemoteAvatars { get; private set; }
+    public bool IsLocalDowned => _localDowned;
+    public float LocalDownedTimeRemaining => _localDownedTimer;
     public DiverSpriteLayer[] LastCapturedLocalLayers { get; private set; } = Array.Empty<DiverSpriteLayer>();
 
     public DiverSyncController(ManualLogSource log)
@@ -173,7 +180,10 @@ public sealed class DiverSyncController
                 SendLocalVitals();
             }
 
-            TickCoopReviveProximity(localTransform.position, activeScene, dt);
+            if (_localDowned)
+                TickLocalDownedState(dt);
+            else
+                TickCoopReviveProximity(localTransform.position, activeScene, dt);
         }
 
         UpdateRemoteAvatars(activeScene, localSprite, dt);
@@ -251,9 +261,20 @@ public sealed class DiverSyncController
                 var pc = Singleton<InGameManager>.Instance.playerCharacter;
                 if (pc.BreathHandler != null)
                 {
-                    maxOxygen = pc.BreathHandler.MaxHP > 1f ? pc.BreathHandler.MaxHP : 100f;
-                    // PlayerBreathHandler initializes m_HP = -1f before Init(); never treat uninitialized -1f as 0 O2!
-                    oxygen = pc.BreathHandler.HP >= 0f ? pc.BreathHandler.HP : maxOxygen;
+                    // CRITICAL: Check MaxHP > 1f BEFORE calling pc.BreathHandler.HP!
+                    // PlayerBreathHandler.HP getter has a lazy-init side effect (`if (m_HP < 0f) m_HP = MaxHP;`).
+                    // Calling HP before BreathHandler.Init() sets m_CharacterStatus poisons m_HP = 0f and instantly kills Dave!
+                    float rawMax = pc.BreathHandler.MaxHP;
+                    if (rawMax > 1f)
+                    {
+                        maxOxygen = rawMax;
+                        oxygen = _localDowned ? 0f : pc.BreathHandler.HP;
+                    }
+                    else
+                    {
+                        maxOxygen = 100f;
+                        oxygen = 100f;
+                    }
                 }
                 isDead = pc.IsRealDead();
                 var gun = pc.CurrentInstanceItemInventory?.gunHandler;
@@ -280,6 +301,8 @@ public sealed class DiverSyncController
         {
             _lastOxygenScene = curScene;
             _hasSeenPositiveOxygenInScene = false;
+            _localDowned = false;
+            _localDownedTimer = 0f;
         }
         if (inDive && oxygen > 1f)
             _hasSeenPositiveOxygenInScene = true;
@@ -293,7 +316,7 @@ public sealed class DiverSyncController
         st.WeaponTid = weaponTid;
         st.Ammo = ammo;
         st.IsDead = isDead;
-        st.IsDowned = inDive && _hasSeenPositiveOxygenInScene && maxOxygen > 1f && oxygen <= 0.01f && !isDead;
+        st.IsDowned = _localDowned || (inDive && _hasSeenPositiveOxygenInScene && maxOxygen > 1f && oxygen <= 0.01f && !isDead);
 
         SendFromLocal(new DiverVitalsPacket
         {
@@ -483,15 +506,88 @@ public sealed class DiverSyncController
         }
     }
 
+    public bool AllowOrEnterCoopDowned(PlayerCharacter pc)
+    {
+        if (_allowingFinalWipe || _session == null || !_session.IsConnected || _session.Peers.Count <= 1)
+            return true;
+
+        if (!HasAnyOtherAliveDiverInDive())
+            return true; // All divers are down -> allow normal wipe/return to boat
+
+        if (!_localDowned)
+        {
+            _localDowned = true;
+            _localDownedTimer = DownedBleedOutSeconds;
+            if (pc != null && pc.BreathHandler != null && pc.BreathHandler.MaxHP > 1f)
+                pc.BreathHandler.SetHP(1f);
+
+            var st = Ledger.GetOrCreate(_session.LocalPeerId);
+            st.IsDowned = true;
+            st.Oxygen = 0f;
+            st.ReviveProgress = 0f;
+            SendFromLocal(new DiverReviveEventPacket
+            {
+                TargetPeerId = _session.LocalPeerId.Value,
+                HelperPeerId = 0,
+                Phase = 0,
+                ProgressOrOxygen = 0f
+            }, DeliveryChannel.ReliableOrdered);
+            _log.LogInfo("[DiverSync] Entered Co-op Downed state — teammate can swim close to revive!");
+        }
+        return false; // Intercept solo Game Over!
+    }
+
+    private bool HasAnyOtherAliveDiverInDive()
+    {
+        if (_session == null) return false;
+        foreach (var kv in Ledger.Divers)
+        {
+            if (kv.Key == _session.LocalPeerId) continue;
+            if (!kv.Value.IsDead && !kv.Value.IsDowned && !kv.Value.SceneName.StartsWith("DR_", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private void TickLocalDownedState(float dt)
+    {
+        if (!Singleton<InGameManager>.hasInstance || Singleton<InGameManager>.Instance.playerCharacter == null)
+        {
+            _localDowned = false;
+            return;
+        }
+        var pc = Singleton<InGameManager>.Instance.playerCharacter;
+        var rb = pc.GetComponent<Rigidbody2D>();
+        if (rb != null) rb.linearVelocity = Vector2.zero;
+        if (pc.BreathHandler != null && pc.BreathHandler.MaxHP > 1f && pc.BreathHandler.HP < 1f)
+            pc.BreathHandler.SetHP(1f);
+
+        _localDownedTimer -= dt;
+        if (_localDownedTimer <= 0f || !HasAnyOtherAliveDiverInDive())
+        {
+            _localDowned = false;
+            _allowingFinalWipe = true;
+            try
+            {
+                if (pc.BreathHandler != null) pc.BreathHandler.SetHP(0f);
+                pc.OnDie();
+            }
+            finally { _allowingFinalWipe = false; }
+        }
+    }
+
     private void ApplyLocalRevive(float restoredOxygen)
     {
+        _localDowned = false;
+        _localDownedTimer = 0f;
         try
         {
             if (Singleton<InGameManager>.hasInstance && Singleton<InGameManager>.Instance.playerCharacter != null)
             {
                 var pc = Singleton<InGameManager>.Instance.playerCharacter;
                 pc.OnRevive();
-                pc.BreathHandler?.SetFillHP(0.4f);
+                if (pc.BreathHandler != null && pc.BreathHandler.MaxHP > 1f)
+                    pc.BreathHandler.SetHP(Mathf.Max(restoredOxygen, pc.BreathHandler.MaxHP * 0.4f));
                 _log.LogInfo($"[DiverSync] Revived by teammate! Oxygen={restoredOxygen:F0}");
             }
         }
@@ -534,9 +630,19 @@ public sealed class DiverSyncController
     {
         if (_session == null) return;
         int visibleCount = 0;
+        bool localInBlueHole = Singleton<InGameManager>.hasInstance;
+        float labelCharSize = 0.125f;
+        var cam = Camera.main;
+        bool is3DTiltedCam = cam != null && Mathf.Abs(Mathf.DeltaAngle(0f, cam.transform.eulerAngles.x)) > 12f;
+        if (cam != null && cam.orthographic)
+            labelCharSize = 0.125f * Mathf.Clamp(cam.orthographicSize / 7.0f, 0.45f, 1.15f);
+        else if (is3DTiltedCam)
+            labelCharSize = 0.085f;
+
         foreach (var av in _avatars.Values)
         {
-            bool visible = av.SceneName == activeScene && !string.IsNullOrEmpty(activeScene);
+            bool remoteInBlueHole = !string.IsNullOrEmpty(av.SceneName) && !av.SceneName.StartsWith("DR_", StringComparison.OrdinalIgnoreCase);
+            bool visible = !string.IsNullOrEmpty(activeScene) && (av.SceneName == activeScene || (localInBlueHole && remoteInBlueHole));
             if (!visible)
             {
                 if (av.Root != null) av.Root.SetActive(false);
@@ -580,12 +686,35 @@ public sealed class DiverSyncController
             if (av.Label != null && _session.Peers.TryGetValue(av.PeerId, out var info))
             {
                 bool inDive = Singleton<InGameManager>.hasInstance;
+                bool inSushi = Singleton<SushiBarManager>.hasInstance;
                 var st = Ledger.GetOrCreate(av.PeerId);
-                string suffix = !inDive
-                    ? ""
-                    : (st.IsDowned ? " [DOWNED!]" : (st.MaxOxygen > 0 ? $" ({st.Oxygen:F0} O2)" : ""));
+                string suffix;
+                if (inDive)
+                {
+                    if (st.IsDowned)
+                        suffix = st.ReviveProgress > 0.01f ? $" [REVIVING {st.ReviveProgress * 100f:F0}%]" : " [DOWNED!]";
+                    else
+                        suffix = st.MaxOxygen > 0 ? $" ({st.Oxygen:F0} O2)" : "";
+                }
+                else if (inSushi && st.WeaponTid > 0)
+                {
+                    suffix = $" [Dish #{st.WeaponTid}]";
+                }
+                else
+                {
+                    suffix = "";
+                }
                 av.Label.text = $"{info.Name}{suffix}";
-                av.Label.transform.rotation = Quaternion.identity;
+                av.Label.characterSize = labelCharSize;
+                av.Label.color = st.IsDowned ? new Color(1f, 0.38f, 0.38f) : Color.white;
+                var labelRot = is3DTiltedCam && cam != null ? cam.transform.rotation : Quaternion.identity;
+                av.Label.transform.rotation = labelRot;
+                if (av.LabelShadow != null)
+                {
+                    av.LabelShadow.text = av.Label.text;
+                    av.LabelShadow.characterSize = labelCharSize;
+                    av.LabelShadow.transform.rotation = labelRot;
+                }
             }
         }
         ActiveRemoteAvatars = visibleCount;
@@ -605,6 +734,10 @@ public sealed class DiverSyncController
         }
 
         var rootPos = av.Root.transform.position;
+        var cam = Camera.main;
+        float tiltX = (cam != null && Mathf.Abs(Mathf.DeltaAngle(0f, cam.transform.eulerAngles.x)) > 12f)
+            ? cam.transform.eulerAngles.x
+            : 0f;
         for (int i = 0; i < av.LayerRenderers.Count; i++)
         {
             var sr = av.LayerRenderers[i];
@@ -628,7 +761,7 @@ public sealed class DiverSyncController
             sr.sortingOrder = l.SortingOrder;
             sr.color = CoopTint;
             sr.transform.position = rootPos + new Vector3(l.OffsetX, l.OffsetY, l.OffsetZ);
-            sr.transform.rotation = Quaternion.Euler(0f, 0f, l.RotationDeg);
+            sr.transform.rotation = Quaternion.Euler(tiltX, 0f, l.RotationDeg);
             sr.transform.localScale = new Vector3(l.ScaleX, l.ScaleY, 1f);
         }
     }
@@ -691,10 +824,10 @@ public sealed class DiverSyncController
 
         var labelObj = new GameObject("Nameplate");
         labelObj.transform.SetParent(go.transform, false);
-        labelObj.transform.localPosition = new Vector3(0f, 1.8f, 0f);
+        labelObj.transform.localPosition = new Vector3(0f, 1.35f, 0f);
         var tm = labelObj.AddComponent<TextMesh>();
         tm.text = $"Diver #{av.PeerId.Value}";
-        tm.characterSize = 0.14f;
+        tm.characterSize = 0.125f;
         tm.fontSize = 32;
         tm.anchor = TextAnchor.MiddleCenter;
         tm.alignment = TextAlignment.Center;
@@ -703,7 +836,24 @@ public sealed class DiverSyncController
         if (labelMr != null)
         {
             if (template != null) labelMr.sortingLayerID = template.sortingLayerID;
-            labelMr.sortingOrder = 500;
+            labelMr.sortingOrder = 502;
+        }
+
+        var shadowObj = new GameObject("NameplateShadow");
+        shadowObj.transform.SetParent(labelObj.transform, false);
+        shadowObj.transform.localPosition = new Vector3(0.04f, -0.04f, 0.02f);
+        var shadowTm = shadowObj.AddComponent<TextMesh>();
+        shadowTm.text = tm.text;
+        shadowTm.characterSize = tm.characterSize;
+        shadowTm.fontSize = tm.fontSize;
+        shadowTm.anchor = TextAnchor.MiddleCenter;
+        shadowTm.alignment = TextAlignment.Center;
+        shadowTm.color = new Color(0.04f, 0.08f, 0.14f, 0.92f);
+        var shadowMr = shadowObj.GetComponent<MeshRenderer>();
+        if (shadowMr != null)
+        {
+            if (template != null) shadowMr.sortingLayerID = template.sortingLayerID;
+            shadowMr.sortingOrder = 501;
         }
 
         av.Root = go;
@@ -712,6 +862,7 @@ public sealed class DiverSyncController
         av.HarpoonLine = line;
         av.BulletTracer = tracer;
         av.Label = tm;
+        av.LabelShadow = shadowTm;
     }
 
     private static Transform? FindLocalPlayerTransform(out SpriteRenderer? sprite, out byte modeFlags)
@@ -740,6 +891,20 @@ public sealed class DiverSyncController
                 sprite = lobbyPlayer.GetComponentInChildren<SpriteRenderer>();
                 modeFlags = 0;
                 return lobbyPlayer.transform;
+            }
+            var farmPlayer = UnityEngine.Object.FindFirstObjectByType<Farm.FarmPlayerView>();
+            if (farmPlayer != null)
+            {
+                sprite = farmPlayer.GetComponentInChildren<SpriteRenderer>();
+                modeFlags = 5;
+                return farmPlayer.transform;
+            }
+            var fishFarmPlayer = UnityEngine.Object.FindFirstObjectByType<FishFarm.FishFarmPlayerView>();
+            if (fishFarmPlayer != null)
+            {
+                sprite = fishFarmPlayer.GetComponentInChildren<SpriteRenderer>();
+                modeFlags = 6;
+                return fishFarmPlayer.transform;
             }
         }
         catch { }
@@ -851,4 +1016,22 @@ internal static class HarpoonResetSyncPatch
 {
     private static void Postfix(HarpoonWeaponHandler __instance) =>
         DiverSyncController.Instance?.NotifyLocalHarpoonState(__instance, forceHide: true);
+}
+
+[HarmonyPatch(typeof(PlayerCharacter), "OnDie_CheckReserve")]
+internal static class PlayerCoopDownedInterceptPatch
+{
+    private static bool Prefix(PlayerCharacter __instance) =>
+        DiverSyncController.Instance?.AllowOrEnterCoopDowned(__instance) ?? true;
+}
+
+[HarmonyPatch(typeof(MeleeWeaponHandler), nameof(MeleeWeaponHandler.StartChainAttack))]
+internal static class MeleeWeaponSwingSyncPatch
+{
+    private static void Postfix(MeleeWeaponHandler __instance)
+    {
+        var ctrl = DiverSyncController.Instance;
+        if (ctrl == null || __instance == null) return;
+        ctrl.NotifyLocalWeaponAction(1, 0, __instance.transform.position, __instance.transform.right, 0);
+    }
 }
