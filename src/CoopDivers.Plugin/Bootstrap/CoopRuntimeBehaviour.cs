@@ -39,6 +39,8 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
     public SushiBarSyncController SushiSync { get; private set; } = null!;
     public HubAndSaveSyncController HubAndSaveSync { get; private set; } = null!;
     public StorySyncController StorySync { get; private set; } = null!;
+    public ProgressionSyncController ProgressionSync { get; private set; } = null!;
+    public MinigameSyncController MinigameSync { get; private set; } = null!;
 
     public string DefaultPlayerName { get; private set; } = "Diver";
     public string LastStatus { get; private set; } = "Offline";
@@ -63,6 +65,8 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
         SushiSync = new SushiBarSyncController(log);
         HubAndSaveSync = new HubAndSaveSyncController(log);
         StorySync = new StorySyncController(log);
+        ProgressionSync = new ProgressionSyncController(log);
+        MinigameSync = new MinigameSyncController(log);
 
         // Register dynamic concrete SABossBase Harmony patches on Mono
         BossSync.RegisterDynamicSaBossPatches(patchRegistry);
@@ -96,6 +100,8 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
         SushiSync.Bind(Session);
         HubAndSaveSync.Bind(Session);
         StorySync.Bind(Session);
+        ProgressionSync.Bind(Session);
+        MinigameSync.Bind(Session);
     }
 
     public void HostSteamLobby(string playerName, ELobbyType lobbyType)
@@ -196,6 +202,7 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
         WorldSync.OnPeerLeft(peer);
         FishSync.OnPeerLeft(peer);
         SushiSync.OnPeerLeft(peer);
+        MinigameSync.OnPeerLeft(peer);
     }
 
     private void DispatchPacket(PeerId from, INetPacket pkt)
@@ -220,7 +227,7 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
             case BossSnapshotPacket or BossDamageRequestPacket or BossEventPacket:
                 BossSync.HandlePacket(from, pkt);
                 break;
-            case SushiShiftStatePacket or SushiCustomerBatchPacket or SushiOrderQueuePacket or SushiActionRequestPacket or SushiActionResultPacket:
+            case SushiShiftStatePacket or SushiCustomerBatchPacket or SushiOrderQueuePacket or SushiActionRequestPacket or SushiActionResultPacket or SushiMenuSyncPacket:
                 SushiSync.HandlePacket(from, pkt);
                 break;
             case SaveChunkPacket or SaveAckPacket or EconomyDeltaPacket or IngredientsDeltaPacket or DiverLootEventPacket:
@@ -228,6 +235,12 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
                 break;
             case StoryEventPacket or DialogueSyncPacket or DialogueChoicePacket or MissionSyncPacket or TimelineSyncPacket or DayStateSyncPacket:
                 StorySync.HandlePacket(from, pkt);
+                break;
+            case MissionProgressPacket or WorldProgressionPacket:
+                ProgressionSync.HandlePacket(from, pkt);
+                break;
+            case MinigameStatePacket:
+                MinigameSync.HandlePacket(from, pkt);
                 break;
         }
     }
@@ -248,6 +261,8 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
         FishSync?.Tick(now, dt);
         BossSync?.Tick(now, dt);
         SushiSync?.Tick(now);
+        HubAndSaveSync?.Tick(now);
+        MinigameSync?.Tick(now);
         _ui?.OnUpdate();
     }
 

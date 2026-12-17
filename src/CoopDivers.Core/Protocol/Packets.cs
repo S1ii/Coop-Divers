@@ -94,6 +94,10 @@ public static class PacketFraming
                 PacketType.DialogueChoice => DialogueChoicePacket.Deserialize(ref r),
                 PacketType.MissionSync => MissionSyncPacket.Deserialize(ref r),
                 PacketType.TimelineSync => TimelineSyncPacket.Deserialize(ref r),
+                PacketType.MissionProgress => MissionProgressPacket.Deserialize(ref r),
+                PacketType.WorldProgression => WorldProgressionPacket.Deserialize(ref r),
+                PacketType.SushiMenuSync => SushiMenuSyncPacket.Deserialize(ref r),
+                PacketType.MinigameState => MinigameStatePacket.Deserialize(ref r),
                 _ => throw new InvalidOperationException($"Unknown packet type {(byte)type}")
             };
             return true;
@@ -1306,4 +1310,98 @@ public sealed class TimelineSyncPacket : INetPacket
 
     public void Serialize(NetWriter w) { w.WriteInt32(TimelineTid); w.WriteByte(Action); }
     public static TimelineSyncPacket Deserialize(ref NetReader r) => new() { TimelineTid = r.ReadInt32(), Action = r.ReadByte() };
+}
+
+public sealed class MissionProgressPacket : INetPacket
+{
+    public PacketType Type => PacketType.MissionProgress;
+    public int ClearType { get; set; }
+    public int Target { get; set; }
+    public int Count { get; set; }
+    public bool IsSet { get; set; }
+
+    public void Serialize(NetWriter w) { w.WriteInt32(ClearType); w.WriteInt32(Target); w.WriteInt32(Count); w.WriteBool(IsSet); }
+    public static MissionProgressPacket Deserialize(ref NetReader r) => new()
+    {
+        ClearType = r.ReadInt32(),
+        Target = r.ReadInt32(),
+        Count = r.ReadInt32(),
+        IsSet = r.ReadBool()
+    };
+}
+
+public sealed class WorldProgressionPacket : INetPacket
+{
+    public PacketType Type => PacketType.WorldProgression;
+    // 0=UnlockMissionTask, 1=UnlockSnsGrade, 2=CookstaLikes, 3=WeatherChange, 4=GlobalSignalSend, 5=GlobalSignalRemove
+    public byte Kind { get; set; }
+    public int IntParam1 { get; set; }
+    public int IntParam2 { get; set; }
+
+    public void Serialize(NetWriter w) { w.WriteByte(Kind); w.WriteInt32(IntParam1); w.WriteInt32(IntParam2); }
+    public static WorldProgressionPacket Deserialize(ref NetReader r) => new()
+    {
+        Kind = r.ReadByte(),
+        IntParam1 = r.ReadInt32(),
+        IntParam2 = r.ReadInt32()
+    };
+}
+
+public sealed class SushiMenuSyncPacket : INetPacket
+{
+    public PacketType Type => PacketType.SushiMenuSync;
+    public int SlotId { get; set; }
+    public int RecipeId { get; set; }
+    public int Place { get; set; }
+    public int Amount { get; set; }
+    public bool IsRemove { get; set; }
+
+    public void Serialize(NetWriter w)
+    {
+        w.WriteInt32(SlotId);
+        w.WriteInt32(RecipeId);
+        w.WriteInt32(Place);
+        w.WriteInt32(Amount);
+        w.WriteBool(IsRemove);
+    }
+
+    public static SushiMenuSyncPacket Deserialize(ref NetReader r) => new()
+    {
+        SlotId = r.ReadInt32(),
+        RecipeId = r.ReadInt32(),
+        Place = r.ReadInt32(),
+        Amount = r.ReadInt32(),
+        IsRemove = r.ReadBool()
+    };
+}
+
+public sealed class MinigameStatePacket : INetPacket
+{
+    public PacketType Type => PacketType.MinigameState;
+    public ushort PeerId { get; set; }
+    public string ActivityName { get; set; } = string.Empty;
+    public int Seed { get; set; }
+    public bool IsActive { get; set; }
+    public bool Success { get; set; }
+    public int Score { get; set; }
+
+    public void Serialize(NetWriter w)
+    {
+        w.WriteUInt16(PeerId);
+        w.WriteString(ActivityName, 48);
+        w.WriteInt32(Seed);
+        w.WriteBool(IsActive);
+        w.WriteBool(Success);
+        w.WriteInt32(Score);
+    }
+
+    public static MinigameStatePacket Deserialize(ref NetReader r) => new()
+    {
+        PeerId = r.ReadUInt16(),
+        ActivityName = r.ReadString(48),
+        Seed = r.ReadInt32(),
+        IsActive = r.ReadBool(),
+        Success = r.ReadBool(),
+        Score = r.ReadInt32()
+    };
 }

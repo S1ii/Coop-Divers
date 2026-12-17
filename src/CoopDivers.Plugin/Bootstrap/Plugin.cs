@@ -72,7 +72,10 @@ public sealed class Plugin : BaseUnityPlugin
             typeof(SushiTableTrashSyncPatch),
             typeof(SushiCustomerOrderSyncPatch),
             typeof(SushiCustomerSpawnGuardPatch),
-            typeof(SushiWasabiRefillSyncPatch));
+            typeof(SushiWasabiRefillSyncPatch),
+            typeof(SushiMenuAddSyncPatch),
+            typeof(SushiMenuRemoveSyncPatch),
+            typeof(SushiNextPhaseSyncPatch));
         _patchRegistry.ApplyModule("SaveAndEconomy",
             typeof(ClientSaveGameGuardPatch),
             typeof(ClientSaveAllGuardPatch),
@@ -80,7 +83,9 @@ public sealed class Plugin : BaseUnityPlugin
             typeof(IngredientsDecreaseSyncPatch),
             typeof(EconomyAddGoodsSyncPatch),
             typeof(LootBoxAddSyncPatch),
-            typeof(LobbyPostRoutineMergePatch));
+            typeof(LobbyPostRoutineMergePatch),
+            typeof(FarmBuyShopSyncPatch),
+            typeof(FarmSellStorageSyncPatch));
         _patchRegistry.ApplyModule("Story",
             typeof(DayManagerProceedPatch),
             typeof(DialogueContinueSyncPatch),
@@ -90,6 +95,20 @@ public sealed class Plugin : BaseUnityPlugin
             typeof(ClientTutorialGuardPatch),
             typeof(ChoiceDialogueFirstSyncPatch),
             typeof(ChoiceDialogueSecondSyncPatch));
+        _patchRegistry.ApplyModule("Progression",
+            typeof(MissionUpdateProgressSyncPatch),
+            typeof(MissionSetConditionSyncPatch),
+            typeof(UnlockMissionTaskSyncPatch),
+            typeof(UnlockSnsGradeSyncPatch),
+            typeof(CookstaLikesSyncPatch),
+            typeof(WeatherChangeSyncPatch),
+            typeof(GlobalSignalSendSyncPatch),
+            typeof(GlobalSignalRemoveSyncPatch));
+        _patchRegistry.ApplyModule("Minigames",
+            typeof(BalatroStartSyncPatch),
+            typeof(VipCookingFinishSyncPatch),
+            typeof(SushiDrinkQteStartPatch),
+            typeof(SushiDrinkQteEndPatch));
 
         var hostObj = new GameObject("CoopDivers_Runtime");
         hostObj.hideFlags = HideFlags.HideAndDontSave;

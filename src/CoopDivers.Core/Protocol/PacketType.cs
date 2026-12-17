@@ -59,5 +59,9 @@ public enum PacketType : byte
     DialogueSync = 0x66,
     DialogueChoice = 0x67,
     MissionSync = 0x68,
-    TimelineSync = 0x69
+    TimelineSync = 0x69,
+    MissionProgress = 0x6A,
+    WorldProgression = 0x6B,
+    SushiMenuSync = 0x6C,
+    MinigameState = 0x6D
 }

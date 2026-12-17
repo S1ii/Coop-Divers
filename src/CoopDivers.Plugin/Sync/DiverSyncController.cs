@@ -906,6 +906,20 @@ public sealed class DiverSyncController
                 modeFlags = 6;
                 return fishFarmPlayer.transform;
             }
+            var stealthPlayer = UnityEngine.Object.FindFirstObjectByType<PlayerCharacter_Stealth>();
+            if (stealthPlayer != null)
+            {
+                sprite = stealthPlayer.GetComponentInChildren<SpriteRenderer>();
+                modeFlags = 7;
+                return stealthPlayer.transform;
+            }
+            var dredgeBoat = UnityEngine.Object.FindFirstObjectByType<Dredge.DredgePlayerBoat>();
+            if (dredgeBoat != null)
+            {
+                sprite = dredgeBoat.GetComponentInChildren<SpriteRenderer>();
+                modeFlags = 8;
+                return dredgeBoat.transform;
+            }
         }
         catch { }
         return null;

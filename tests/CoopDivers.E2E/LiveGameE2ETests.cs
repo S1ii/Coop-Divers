@@ -216,7 +216,7 @@ public sealed class LiveGameE2ETests
         Assert.True(h.GetProperty("ok").GetBoolean(), healthJson);
         Assert.True(h.GetProperty("silent").GetBoolean(), "Game must run silently off-screen!");
         Assert.Equal(0, h.GetProperty("failedPatchModules").GetInt32());
-        Assert.True(h.GetProperty("patchesBound").GetInt32() >= 73, $"Expected >=73 bound patches, got: {healthJson}");
+        Assert.True(h.GetProperty("patchesBound").GetInt32() >= 90, $"Expected >=90 bound patches across 12 modules, got: {healthJson}");
         Assert.True(h.GetProperty("saBossTypesDiscovered").GetInt32() >= 10, $"Expected >=10 SA bosses, got: {healthJson}");
 
         var patchesJson = await Http.GetStringAsync($"{baseUrl}/patches");
@@ -272,6 +272,7 @@ public sealed class LiveGameE2ETests
 
         // Verify core multi-domain sync (chat, weapon, anti-double-loot chest lock, sushi wasabi lock, live SHA-256 /sync-save)
         string? receivedChat = null;
+        string? receivedMinigame = null;
         var worldResultsC1 = new List<WorldInteractionResultPacket>();
         var sushiResults = new List<SushiActionResultPacket>();
         var saveAssemblerC1 = new SaveTransferAssembler();
@@ -283,6 +284,7 @@ public sealed class LiveGameE2ETests
         {
             if (pkt is WorldInteractionResultPacket wr) worldResultsC1.Add(wr);
             if (pkt is SushiActionResultPacket sr) sushiResults.Add(sr);
+            if (pkt is MinigameStatePacket mg && mg.IsActive) receivedMinigame = mg.ActivityName;
             if (pkt is SaveChunkPacket sc && saveAssemblerC1.AddChunk(sc, out var buf) && buf != null)
             {
                 assembledSaveC1 = buf;
@@ -298,11 +300,12 @@ public sealed class LiveGameE2ETests
         c1.SendTo(PeerId.Host, new WorldInteractionRequestPacket { SceneEpoch = 1, ObjectId = testChestId, Kind = 0 }, DeliveryChannel.ReliableOrdered);
         c2.SendTo(PeerId.Host, new WorldInteractionRequestPacket { SceneEpoch = 1, ObjectId = testChestId, Kind = 0 }, DeliveryChannel.ReliableOrdered);
         c1.SendTo(PeerId.Host, new SushiActionRequestPacket { ActionKind = 5 }, DeliveryChannel.ReliableOrdered);
+        c2.SendTo(PeerId.Host, new MinigameStatePacket { PeerId = c2.LocalPeerId.Value, ActivityName = "Balatro", IsActive = true }, DeliveryChannel.ReliableOrdered);
         await GetOkAsync($"{baseUrl}/sync-save");
 
         var waitSync = DateTime.UtcNow;
         while ((DateTime.UtcNow - waitSync).TotalSeconds < 6.0 &&
-               (receivedChat == null || worldResultsC1.Count < 2 || sushiResults.Count < 1 || assembledSaveC1 == null))
+               (receivedChat == null || receivedMinigame == null || worldResultsC1.Count < 2 || sushiResults.Count < 1 || assembledSaveC1 == null))
         {
             double now = (DateTime.UtcNow - t0).TotalSeconds;
             c1.Update(now);
@@ -310,6 +313,7 @@ public sealed class LiveGameE2ETests
             await Task.Delay(25);
         }
         Assert.Equal("BotDiverA:Visual E2E lobby check!", receivedChat);
+        Assert.Equal("Balatro", receivedMinigame);
         Assert.Single(worldResultsC1, r => r.ObjectId == testChestId && r.Approved);
         Assert.Single(worldResultsC1, r => r.ObjectId == testChestId && !r.Approved);
         Assert.Contains(sushiResults, r => r.ActionKind == 5 && r.Approved);

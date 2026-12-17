@@ -157,6 +157,23 @@ public sealed class SushiBarSyncController
         return false;
     }
 
+    public void OnLocalMenuChanged(int slotId, int recipeId, SushiBar.Place place, int amount, bool isRemove)
+    {
+        if (_applyingRemote || _session == null || !_session.IsConnected) return;
+        var pkt = new SushiMenuSyncPacket
+        {
+            SlotId = slotId,
+            RecipeId = recipeId,
+            Place = (int)place,
+            Amount = amount,
+            IsRemove = isRemove
+        };
+        if (_session.Role == SessionRole.Host)
+            _session.BroadcastAll(pkt, DeliveryChannel.ReliableOrdered);
+        else
+            _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
+    }
+
     public void OnWasabiRefilled()
     {
         if (_applyingRemote || _session == null || !_session.IsConnected) return;
@@ -265,6 +282,12 @@ public sealed class SushiBarSyncController
                 ApplyClientCustomerBatch(batch);
                 break;
 
+            case SushiMenuSyncPacket menu:
+                ApplyRemoteMenuChange(menu);
+                if (_session.Role == SessionRole.Host)
+                    _session.BroadcastExcept(from, menu, DeliveryChannel.ReliableOrdered);
+                break;
+
             case SushiActionRequestPacket req when _session.Role == SessionRole.Host:
                 bool ok = req.ActionKind switch
                 {
@@ -299,6 +322,22 @@ public sealed class SushiBarSyncController
                     ApplyWasabiRefill();
                 break;
         }
+    }
+
+    private void ApplyRemoteMenuChange(SushiMenuSyncPacket menu)
+    {
+        if (!SingletonNoMono<SushiBarMenuManager>.hasInstance) return;
+        _applyingRemote = true;
+        try
+        {
+            var mgr = SingletonNoMono<SushiBarMenuManager>.Instance;
+            if (menu.IsRemove)
+                mgr.RemoveMenu(menu.SlotId);
+            else
+                mgr.AddMenu(menu.SlotId, menu.RecipeId, out _, (SushiBar.Place)menu.Place, menu.Amount);
+        }
+        catch { }
+        finally { _applyingRemote = false; }
     }
 
     private void ApplyClientCustomerBatch(SushiCustomerBatchPacket batch)
@@ -450,4 +489,33 @@ internal static class SushiWasabiRefillSyncPatch
 {
     private static void Postfix() =>
         SushiBarSyncController.Instance?.OnWasabiRefilled();
+}
+
+[HarmonyPatch(typeof(SushiBarMenuManager), nameof(SushiBarMenuManager.AddMenu),
+    new[] { typeof(int), typeof(int), typeof(int), typeof(SushiBar.Place), typeof(int) },
+    new[] { ArgumentType.Normal, ArgumentType.Normal, ArgumentType.Out, ArgumentType.Normal, ArgumentType.Normal })]
+internal static class SushiMenuAddSyncPatch
+{
+    private static void Postfix(int slotID, int recipeID, SushiBar.Place place, int amount, bool __result)
+    {
+        if (__result)
+            SushiBarSyncController.Instance?.OnLocalMenuChanged(slotID, recipeID, place, amount, isRemove: false);
+    }
+}
+
+[HarmonyPatch(typeof(SushiBarMenuManager), nameof(SushiBarMenuManager.RemoveMenu), new[] { typeof(int) })]
+internal static class SushiMenuRemoveSyncPatch
+{
+    private static void Postfix(int slotID, bool __result)
+    {
+        if (__result)
+            SushiBarSyncController.Instance?.OnLocalMenuChanged(slotID, 0, SushiBar.Place.Main, 0, isRemove: true);
+    }
+}
+
+[HarmonyPatch(typeof(SushiBarManager), nameof(SushiBarManager.OnNextPhase_Start))]
+internal static class SushiNextPhaseSyncPatch
+{
+    private static void Postfix() =>
+        SushiBarSyncController.Instance?.NotifyHostShiftPhase(1);
 }

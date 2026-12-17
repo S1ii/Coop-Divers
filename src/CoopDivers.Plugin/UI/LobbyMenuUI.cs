@@ -260,7 +260,10 @@ public sealed class LobbyMenuUI
             if (inDive && _runtime.DiverSync.Ledger.Divers.TryGetValue(p.PeerId, out var st) && st.MaxOxygen > 0)
                 o2 = st.IsDowned ? " <color=#FF5555>DOWNED!</color>" : $" <color=#7CFFB2>{st.Oxygen:F0} O2</color>";
             string shortScene = p.CurrentScene.Replace("DR_BlueHole_", "BH_");
-            GUI.Label(new Rect(box.x + 10, y, box.width - 20, 22), $"{tag} {p.Name}{o2} | {shortScene}", _labelStyle);
+            string activity = _runtime.MinigameSync.PeerActivities.TryGetValue(p.PeerId, out var act) && !string.IsNullOrEmpty(act)
+                ? $" <color=#FFD95A>[{act}]</color>"
+                : string.Empty;
+            GUI.Label(new Rect(box.x + 10, y, box.width - 20, 22), $"{tag} {p.Name}{o2}{activity} | {shortScene}", _labelStyle);
             y += 22;
         }
     }

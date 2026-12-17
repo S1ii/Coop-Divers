@@ -145,7 +145,11 @@ public sealed class ProtocolTests
             new EconomyDeltaPacket { GoodsType = 1, Delta = 500, AuthoritativeTotal = 2500 },
             new SushiActionResultPacket { ActorPeerId = 1, ActionKind = 6, SeatNumber = 42, Approved = true },
             new FishLifecyclePacket { SceneEpoch = 2, FishId = 999111u, EventKind = 0, ActorPeerId = 2 },
-            new SaveAckPacket { TransferId = 7, FingerprintHash = 0xABCD1234u, Loaded = true, Error = "" }
+            new SaveAckPacket { TransferId = 7, FingerprintHash = 0xABCD1234u, Loaded = true, Error = "" },
+            new MissionProgressPacket { ClearType = 3, Target = 2001, Count = 2, IsSet = false },
+            new WorldProgressionPacket { Kind = 4, IntParam1 = 12, IntParam2 = 1 },
+            new SushiMenuSyncPacket { SlotId = 2, RecipeId = 5003, Place = 0, Amount = 4, IsRemove = false },
+            new MinigameStatePacket { PeerId = 3, ActivityName = "Balatro", Seed = 777123, IsActive = true, Success = false, Score = 450 }
         };
 
         foreach (var pkt in samples)
