@@ -29,6 +29,7 @@
     <Reference Include="BehaviorDesigner.Runtime" HintPath="$(ManagedDir)\BehaviorDesigner.Runtime.dll" Private="false" />
     <Reference Include="WeaponSystem" HintPath="$(ManagedDir)\WeaponSystem.dll" Private="false" />
     <Reference Include="Interaction" HintPath="$(ManagedDir)\Interaction.dll" Private="false" />
+    <Reference Include="EzCoding" HintPath="$(ManagedDir)\EzCoding.dll" Private="false" />
     <Reference Include="Unity.TextMeshPro" HintPath="$(ManagedDir)\Unity.TextMeshPro.dll" Private="false" />
     <Reference Include="Unity.ResourceManager" HintPath="$(ManagedDir)\Unity.ResourceManager.dll" Private="false" />
     <Reference Include="Unity.Addressables" HintPath="$(ManagedDir)\Unity.Addressables.dll" Private="false" />

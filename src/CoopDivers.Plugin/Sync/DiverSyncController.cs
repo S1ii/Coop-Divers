@@ -5,9 +5,12 @@ using CoopDivers.Core.Protocol;
 using CoopDivers.Core.Session;
 using CoopDivers.Core.Transport;
 using CoopDivers.Core.World;
+using CoopDivers.Plugin.UI;
 using HarmonyLib;
+using TMPro;
 using UnityEngine;
 using UnityEngine.SceneManagement;
+using UnityEngine.UI;
 
 namespace CoopDivers.Plugin.Sync;
 
@@ -49,8 +52,13 @@ public sealed class DiverSyncController
         public readonly List<SpriteRenderer> LayerRenderers = new();
         public bool HasVisualLayers;
         public DiverSpriteLayer[] PendingLayers = Array.Empty<DiverSpriteLayer>();
-        public TextMesh Label = null!;
-        public TextMesh LabelShadow = null!;
+        public Canvas NameplateCanvas = null!;
+        public RectTransform NameplatePanel = null!;
+        public Image NameplateBg = null!;
+        public TextMeshProUGUI NameplateText = null!;
+        public GameObject NameplateO2Root = null!;
+        public Image NameplateO2Fill = null!;
+        public Image NameplateBadgeDot = null!;
         public BoxCollider2D Hitbox = null!;
         public LineRenderer HarpoonLine = null!;
         public LineRenderer BulletTracer = null!;
@@ -631,13 +639,9 @@ public sealed class DiverSyncController
         if (_session == null) return;
         int visibleCount = 0;
         bool localInBlueHole = Singleton<InGameManager>.hasInstance;
-        float labelCharSize = 0.125f;
         var cam = Camera.main;
         bool is3DTiltedCam = cam != null && Mathf.Abs(Mathf.DeltaAngle(0f, cam.transform.eulerAngles.x)) > 12f;
-        if (cam != null && cam.orthographic)
-            labelCharSize = 0.125f * Mathf.Clamp(cam.orthographicSize / 7.0f, 0.45f, 1.15f);
-        else if (is3DTiltedCam)
-            labelCharSize = 0.085f;
+        var gameFont = NativeCoopTheme.GetGameFont();
 
         foreach (var av in _avatars.Values)
         {
@@ -664,10 +668,10 @@ public sealed class DiverSyncController
             if (av.HasVisualLayers && av.PendingLayers.Length > 0)
             {
                 av.Root.transform.rotation = Quaternion.identity;
-                av.FallbackRenderer.enabled = false;
+                if (av.FallbackRenderer != null) av.FallbackRenderer.enabled = false;
                 RenderMultiSpriteLayers(av);
             }
-            else
+            else if (av.FallbackRenderer != null)
             {
                 av.Root.transform.rotation = Quaternion.Euler(0f, 0f, av.TargetRot);
                 av.FallbackRenderer.enabled = true;
@@ -683,37 +687,98 @@ public sealed class DiverSyncController
                     av.BulletTracer.enabled = false;
             }
 
-            if (av.Label != null && _session.Peers.TryGetValue(av.PeerId, out var info))
+            if (av.NameplateCanvas != null && _session.Peers.TryGetValue(av.PeerId, out var info))
             {
                 bool inDive = Singleton<InGameManager>.hasInstance;
                 bool inSushi = Singleton<SushiBarManager>.hasInstance;
                 var st = Ledger.GetOrCreate(av.PeerId);
-                string suffix;
-                if (inDive)
+
+                if (gameFont != null && av.NameplateText != null && av.NameplateText.font != gameFont)
+                    av.NameplateText.font = gameFont;
+
+                string labelText = info.Name;
+                if (inDive && st.IsDowned)
                 {
-                    if (st.IsDowned)
-                        suffix = st.ReviveProgress > 0.01f ? $" [REVIVING {st.ReviveProgress * 100f:F0}%]" : " [DOWNED!]";
-                    else
-                        suffix = st.MaxOxygen > 0 ? $" ({st.Oxygen:F0} O2)" : "";
+                    labelText = st.ReviveProgress > 0.01f
+                        ? $"{info.Name}  {NativeCoopTheme.L("РЕАНИМ.", "REVIVE")} {st.ReviveProgress * 100f:F0}%"
+                        : $"{info.Name}  {NativeCoopTheme.L("БЕЗ O2!", "DOWNED!")}";
                 }
                 else if (inSushi && st.WeaponTid > 0)
                 {
-                    suffix = $" [Dish #{st.WeaponTid}]";
+                    labelText = $"{info.Name}  #{st.WeaponTid}";
                 }
-                else
+
+                if (av.NameplateText != null)
                 {
-                    suffix = "";
+                    av.NameplateText.text = labelText;
+                    av.NameplateText.color = st.IsDowned ? NativeCoopTheme.TextDanger : NativeCoopTheme.TextPrimary;
                 }
-                av.Label.text = $"{info.Name}{suffix}";
-                av.Label.characterSize = labelCharSize;
-                av.Label.color = st.IsDowned ? new Color(1f, 0.38f, 0.38f) : Color.white;
-                var labelRot = is3DTiltedCam && cam != null ? cam.transform.rotation : Quaternion.identity;
-                av.Label.transform.rotation = labelRot;
-                if (av.LabelShadow != null)
+
+                bool showO2Bar = inDive && st.MaxOxygen > 1f;
+                if (av.NameplateO2Root != null)
+                    av.NameplateO2Root.SetActive(showO2Bar);
+                if (showO2Bar && av.NameplateO2Fill != null)
                 {
-                    av.LabelShadow.text = av.Label.text;
-                    av.LabelShadow.characterSize = labelCharSize;
-                    av.LabelShadow.transform.rotation = labelRot;
+                    float frac = Mathf.Clamp01(st.Oxygen / st.MaxOxygen);
+                    av.NameplateO2Fill.rectTransform.anchorMax = new Vector2(frac, 1f);
+                    av.NameplateO2Fill.color = st.IsDowned
+                        ? NativeCoopTheme.TextDanger
+                        : frac < 0.25f ? new Color(1f, 0.42f, 0.25f, 1f) : NativeCoopTheme.CyanHighlight;
+                }
+
+                if (av.NameplateBadgeDot != null)
+                    av.NameplateBadgeDot.color = st.IsDowned ? NativeCoopTheme.TextDanger : NativeCoopTheme.TextGold;
+
+                if (av.NameplatePanel != null && av.NameplateText != null)
+                {
+                    float prefW = Mathf.Clamp(av.NameplateText.preferredWidth + 32f, 118f, 260f);
+                    float panelH = showO2Bar ? 38f : 28f;
+                    av.NameplatePanel.sizeDelta = new Vector2(prefW, panelH);
+                }
+
+                if (cam != null)
+                {
+                    float frustumH = cam.orthographic
+                        ? 2f * cam.orthographicSize
+                        : 2f * Vector3.Distance(cam.transform.position, av.Root.transform.position) * Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad);
+                    float worldScale = Mathf.Clamp((frustumH / 1080f) * 1.05f, 0.002f, 0.05f);
+                    av.NameplateCanvas.transform.localScale = Vector3.one * worldScale;
+                    av.NameplateCanvas.transform.rotation = is3DTiltedCam ? cam.transform.rotation : Quaternion.identity;
+
+                    Vector3 anchorPos;
+                    if (is3DTiltedCam)
+                    {
+                        anchorPos = av.Root.transform.position + cam.transform.up * 2.65f - cam.transform.forward * 0.25f;
+                    }
+                    else if (inDive)
+                    {
+                        // In Blue Hole, keep nameplate right above the diver's helmet (avoid bubble/trail sprite bounds pushing it up into surface bloom)
+                        anchorPos = new Vector3(av.Root.transform.position.x, av.Root.transform.position.y + 1.05f, av.Root.transform.position.z - 0.1f);
+                    }
+                    else
+                    {
+                        float topY = av.Root.transform.position.y + 1.35f;
+                        bool foundBounds = false;
+                        float bestY = float.MinValue;
+                        for (int i = 0; i < av.LayerRenderers.Count; i++)
+                        {
+                            var sr = av.LayerRenderers[i];
+                            if (sr != null && sr.gameObject.activeInHierarchy && sr.sprite != null)
+                            {
+                                bestY = Mathf.Max(bestY, sr.bounds.max.y);
+                                foundBounds = true;
+                            }
+                        }
+                        if (!foundBounds && av.FallbackRenderer != null && av.FallbackRenderer.enabled && av.FallbackRenderer.sprite != null)
+                        {
+                            bestY = av.FallbackRenderer.bounds.max.y;
+                            foundBounds = true;
+                        }
+                        if (foundBounds)
+                            topY = bestY + worldScale * 26f;
+                        anchorPos = new Vector3(av.Root.transform.position.x, topY, av.Root.transform.position.z - 0.1f);
+                    }
+                    av.NameplateCanvas.transform.position = anchorPos;
                 }
             }
         }
@@ -822,47 +887,80 @@ public sealed class DiverSyncController
         tracer.sortingOrder = 305;
         tracer.enabled = false;
 
-        var labelObj = new GameObject("Nameplate");
-        labelObj.transform.SetParent(go.transform, false);
-        labelObj.transform.localPosition = new Vector3(0f, 1.35f, 0f);
-        var tm = labelObj.AddComponent<TextMesh>();
-        tm.text = $"Diver #{av.PeerId.Value}";
-        tm.characterSize = 0.125f;
-        tm.fontSize = 32;
-        tm.anchor = TextAnchor.MiddleCenter;
-        tm.alignment = TextAlignment.Center;
-        tm.color = Color.white;
-        var labelMr = labelObj.GetComponent<MeshRenderer>();
-        if (labelMr != null)
-        {
-            if (template != null) labelMr.sortingLayerID = template.sortingLayerID;
-            labelMr.sortingOrder = 502;
-        }
+        NativeCoopTheme.EnsureSprites();
+        var canvasObj = new GameObject("CoopNameplateCanvas", typeof(RectTransform), typeof(Canvas));
+        canvasObj.transform.SetParent(go.transform, false);
+        canvasObj.transform.localPosition = new Vector3(0f, 1.45f, -0.1f);
+        canvasObj.transform.localScale = Vector3.one * 0.011f;
+        var npCanvas = canvasObj.GetComponent<Canvas>();
+        npCanvas.renderMode = RenderMode.WorldSpace;
+        npCanvas.overrideSorting = true;
+        if (template != null) npCanvas.sortingLayerID = template.sortingLayerID;
+        npCanvas.sortingOrder = 520;
+        var canvasRt = canvasObj.GetComponent<RectTransform>();
+        canvasRt.sizeDelta = new Vector2(260f, 44f);
 
-        var shadowObj = new GameObject("NameplateShadow");
-        shadowObj.transform.SetParent(labelObj.transform, false);
-        shadowObj.transform.localPosition = new Vector3(0.04f, -0.04f, 0.02f);
-        var shadowTm = shadowObj.AddComponent<TextMesh>();
-        shadowTm.text = tm.text;
-        shadowTm.characterSize = tm.characterSize;
-        shadowTm.fontSize = tm.fontSize;
-        shadowTm.anchor = TextAnchor.MiddleCenter;
-        shadowTm.alignment = TextAlignment.Center;
-        shadowTm.color = new Color(0.04f, 0.08f, 0.14f, 0.92f);
-        var shadowMr = shadowObj.GetComponent<MeshRenderer>();
-        if (shadowMr != null)
-        {
-            if (template != null) shadowMr.sortingLayerID = template.sortingLayerID;
-            shadowMr.sortingOrder = 501;
-        }
+        var pillImg = NativeCoopTheme.CreateSlicedImage(canvasObj.transform, "PillBg", NativeCoopTheme.NameplatePillSprite);
+        var pillRt = pillImg.rectTransform;
+        pillRt.anchorMin = new Vector2(0.5f, 0.5f);
+        pillRt.anchorMax = new Vector2(0.5f, 0.5f);
+        pillRt.pivot = new Vector2(0.5f, 0.5f);
+        pillRt.sizeDelta = new Vector2(148f, 28f);
+
+        // Tiny diamond pixel badge matching Dave's party indicator
+        var dotGo = new GameObject("BadgeDot", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
+        dotGo.transform.SetParent(pillRt, false);
+        var dotImg = dotGo.GetComponent<Image>();
+        dotImg.sprite = NativeCoopTheme.SolidWhiteSprite;
+        dotImg.color = NativeCoopTheme.TextGold;
+        var dotRt = dotImg.rectTransform;
+        dotRt.anchorMin = new Vector2(0f, 1f);
+        dotRt.anchorMax = new Vector2(0f, 1f);
+        dotRt.pivot = new Vector2(0.5f, 0.5f);
+        dotRt.sizeDelta = new Vector2(7f, 7f);
+        dotRt.anchoredPosition = new Vector2(13f, -14f);
+        dotRt.localRotation = Quaternion.Euler(0f, 0f, 45f);
+
+        var nameTxt = NativeCoopTheme.CreateText(pillRt, "NameText", $"Diver #{av.PeerId.Value}", 16f, NativeCoopTheme.TextPrimary, TextAlignmentOptions.MidlineLeft, FontStyles.Bold);
+        nameTxt.rectTransform.anchorMin = new Vector2(0f, 1f);
+        nameTxt.rectTransform.anchorMax = new Vector2(1f, 1f);
+        nameTxt.rectTransform.pivot = new Vector2(0.5f, 1f);
+        nameTxt.rectTransform.offsetMin = new Vector2(24f, -26f);
+        nameTxt.rectTransform.offsetMax = new Vector2(-8f, -2f);
+
+        // Miniature pixel oxygen bar shown only during Blue Hole dives
+        var o2Root = new GameObject("O2Bar", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
+        o2Root.transform.SetParent(pillRt, false);
+        var o2Track = o2Root.GetComponent<Image>();
+        o2Track.sprite = NativeCoopTheme.SolidWhiteSprite;
+        o2Track.color = new Color(0.015f, 0.055f, 0.095f, 0.95f);
+        var o2Rt = o2Track.rectTransform;
+        o2Rt.anchorMin = new Vector2(0f, 0f);
+        o2Rt.anchorMax = new Vector2(1f, 0f);
+        o2Rt.pivot = new Vector2(0.5f, 0f);
+        o2Rt.offsetMin = new Vector2(8f, 5f);
+        o2Rt.offsetMax = new Vector2(-8f, 11f);
+
+        var o2FillGo = new GameObject("Fill", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
+        o2FillGo.transform.SetParent(o2Rt, false);
+        var o2Fill = o2FillGo.GetComponent<Image>();
+        o2Fill.sprite = NativeCoopTheme.SolidWhiteSprite;
+        o2Fill.color = NativeCoopTheme.CyanHighlight;
+        NativeCoopTheme.StretchFill(o2Fill.rectTransform, 1, 1, 1, 1);
+        o2Root.SetActive(false);
 
         av.Root = go;
         av.FallbackRenderer = sr;
         av.Hitbox = col;
         av.HarpoonLine = line;
         av.BulletTracer = tracer;
-        av.Label = tm;
-        av.LabelShadow = shadowTm;
+        av.NameplateCanvas = npCanvas;
+        av.NameplatePanel = pillRt;
+        av.NameplateBg = pillImg;
+        av.NameplateText = nameTxt;
+        av.NameplateO2Root = o2Root;
+        av.NameplateO2Fill = o2Fill;
+        av.NameplateBadgeDot = dotImg;
     }
 
     private static Transform? FindLocalPlayerTransform(out SpriteRenderer? sprite, out byte modeFlags)

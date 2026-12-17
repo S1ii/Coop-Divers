@@ -167,11 +167,12 @@ public sealed class LiveGameE2ETests
                 }, DeliveryChannel.Unreliable);
             }
 
+            bool inDiveScene = !scene.StartsWith("DR_", StringComparison.OrdinalIgnoreCase);
             bot.SendTo(PeerId.Host, new DiverVitalsPacket
             {
                 PeerId = bot.LocalPeerId.Value,
                 Oxygen = 165f, MaxOxygen = 200f,
-                WeaponTid = 1001, Ammo = 6, MaxAmmo = 8
+                WeaponTid = inDiveScene ? 1001 : 0, Ammo = 6, MaxAmmo = 8
             }, DeliveryChannel.Unreliable);
 
             if (fireVisualEffects && i == 4)
@@ -322,6 +323,11 @@ public sealed class LiveGameE2ETests
         Assert.False(string.IsNullOrWhiteSpace(gJson));
         c1.SendTo(PeerId.Host, new SaveAckPacket { TransferId = assembledTransferId, FingerprintHash = assembledFingerprint, Loaded = true }, DeliveryChannel.ReliableOrdered);
         for (int k = 0; k < 10; k++) { double now = (DateTime.UtcNow - t0).TotalSeconds; c1.Update(now); c2.Update(now); await Task.Delay(20); }
+
+        // Screenshot 0: Native Title Screen with injected "Кооператив" / "Co-op" menu button (modal closed!)
+        await Http.GetStringAsync($"{baseUrl}/ui?open=false");
+        await Task.Delay(250);
+        await CaptureAndVerifyScreenshotAsync(baseUrl, "00_title_native_menu.png", c1, c2, t0);
 
         // Screenshot 1: Title Screen + Co-op Lobby UI open
         await Http.GetStringAsync($"{baseUrl}/ui?open=true&tab=0");
