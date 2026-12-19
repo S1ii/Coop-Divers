@@ -308,7 +308,7 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
             case SaveChunkPacket or SaveAckPacket or EconomyDeltaPacket or IngredientsDeltaPacket or DiverLootEventPacket:
                 HubAndSaveSync.HandlePacket(from, pkt);
                 break;
-            case StoryEventPacket ev when ev.Kind == 5 || ev.Kind == 6 || ev.Kind == 7:
+            case StoryEventPacket ev when ev.Kind == 5 || ev.Kind == 6 || ev.Kind == 10:
                 SceneSync.HandlePartyGateEvent(from, ev);
                 break;
             case StoryEventPacket or DialogueSyncPacket or DialogueChoicePacket or MissionSyncPacket or TimelineSyncPacket or DayStateSyncPacket:

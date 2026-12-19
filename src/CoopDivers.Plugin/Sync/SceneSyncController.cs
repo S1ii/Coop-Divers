@@ -663,7 +663,7 @@ public sealed class SceneSyncController
                 // Immediately notify all clients to run the exact same MoveSceneElement.OnClick() (boat animation + tutorial clear)!
                 _session.BroadcastAll(new StoryEventPacket
                 {
-                    Kind = 7,
+                    Kind = 10,
                     BundleId = $"{targetKey}|{(int)SceneTransitionType.GameTip}"
                 }, DeliveryChannel.ReliableOrdered);
             }
@@ -873,7 +873,7 @@ public sealed class SceneSyncController
             {
                 _session.BroadcastAll(new StoryEventPacket
                 {
-                    Kind = 7,
+                    Kind = 10,
                     BundleId = $"DIVE|{(int)SceneTransitionType.IngameMove}"
                 }, DeliveryChannel.ReliableOrdered);
             }
@@ -991,7 +991,7 @@ public sealed class SceneSyncController
             return;
         }
 
-        if (ev.Kind == 7) // Host approved unanimous travel -> Client plays exact same departure/dive animation & tutorial cleanup!
+        if (ev.Kind == 10) // Host approved unanimous travel -> Client plays exact same departure/dive animation & tutorial cleanup!
         {
             if (_session.Role == SessionRole.Client)
             {
@@ -1035,7 +1035,7 @@ public sealed class SceneSyncController
         if (_session == null || _session.Role != SessionRole.Host) return;
         _session.BroadcastAll(new StoryEventPacket
         {
-            Kind = 7,
+            Kind = 10,
             BundleId = $"{targetKey}|{(int)transitionType}"
         }, DeliveryChannel.ReliableOrdered);
         ExecuteHostTravel(targetKey, transitionType);
@@ -1269,7 +1269,7 @@ public sealed class SceneSyncController
             UnityEngine.Random.InitState(tr.RandomSeed);
 
             bool comingFromTitle = ActiveSceneName.IndexOf("Title", StringComparison.OrdinalIgnoreCase) >= 0;
-            if (comingFromTitle || tr.SceneName == "DR_Lobby_Entry")
+            if (comingFromTitle)
             {
                 try { AccessTools.Method(AccessTools.TypeByName("SOSingletonFacade"), "Init")?.Invoke(null, null); } catch { }
                 try { if (SingletonNoMono<DayManager>.hasInstance) SingletonNoMono<DayManager>.Instance.ReloadSaveData(); } catch { }
@@ -1298,7 +1298,7 @@ public sealed class SceneSyncController
             else if (tr.SceneName == "DR_Lobby_Entry")
             {
                 LobbyEntry.EnterLobbyTransition = (SceneTransitionType)tr.TransitionType;
-                loader.GoToLobbyEntry((SceneTransitionType)tr.TransitionType, initLoading: true);
+                loader.GoToLobbyEntry((SceneTransitionType)tr.TransitionType, initLoading: comingFromTitle);
             }
             else if (tr.SceneName == SceneLoader.k_SceneName_SushiBar && Singleton<InGameManager>.hasInstance)
             {

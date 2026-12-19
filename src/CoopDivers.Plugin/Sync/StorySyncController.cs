@@ -37,11 +37,13 @@ public sealed class StorySyncController
     private ChoiceDialoguePanel? _activeChoicePanel;
     private readonly Dictionary<int, Button.ButtonClickedEvent> _choiceOriginalClicks = new();
 
-    // Deferred remote scenario & scene-timeline playback (deduplicates auto-triggered scene cutscenes)
+    // Deferred remote scenario & timeline playback (deduplicates async/auto-triggered cutscenes & additive scenes!)
     private readonly Dictionary<string, double> _recentlyStartedScenarios = new(StringComparer.Ordinal);
     private readonly List<(string BundleId, double ExecuteAt)> _pendingRemoteScenarios = new();
     private readonly Dictionary<string, double> _recentlyStartedSceneTimelines = new(StringComparer.Ordinal);
     private readonly List<(string ObjName, double ExecuteAt)> _pendingRemoteSceneTimelines = new();
+    private readonly Dictionary<int, double> _recentlyPlayedTimelines = new();
+    private readonly List<(int Tid, double ExecuteAt)> _pendingRemoteTimelines = new();
 
     public string ActiveVoteBanner { get; private set; } = string.Empty;
 
@@ -95,6 +97,7 @@ public sealed class StorySyncController
         _choiceOriginalClicks.Clear();
         _pendingRemoteScenarios.Clear();
         _pendingRemoteSceneTimelines.Clear();
+        _pendingRemoteTimelines.Clear();
     }
 
     private void ClearVotes()
@@ -222,6 +225,53 @@ public sealed class StorySyncController
 
         ProcessPendingRemoteScenarios(now);
         ProcessPendingRemoteSceneTimelines(now);
+        ProcessPendingRemoteTimelines(now);
+    }
+
+    private void ProcessPendingRemoteTimelines(double now)
+    {
+        if (_pendingRemoteTimelines.Count == 0) return;
+        for (int i = _pendingRemoteTimelines.Count - 1; i >= 0; i--)
+        {
+            var item = _pendingRemoteTimelines[i];
+            if (now < item.ExecuteAt) continue;
+            _pendingRemoteTimelines.RemoveAt(i);
+
+            try
+            {
+                if (_recentlyPlayedTimelines.TryGetValue(item.Tid, out double lastAt) && now - lastAt < 12.0)
+                    continue;
+                if (TimelineManager.Instance == null) continue;
+                var cur = TimelineManager.Instance.currentTimeline;
+                if (cur != null && cur.TimelineID == item.Tid)
+                    continue;
+                if (cur != null)
+                    continue; // Another timeline is already active locally
+
+                // Never double-load an AdditiveScene cutscene if its scene is already loaded!
+                if (Singleton<DataManager>.hasInstance)
+                {
+                    var cs = Singleton<DataManager>.Instance.GetCutScene(item.Tid);
+                    if (cs != null && (TimelineManager.TimelineType)cs.TimelineType == TimelineManager.TimelineType.AdditiveScene
+                        && !string.IsNullOrEmpty(cs.ResourceName))
+                    {
+                        var existingScene = SceneManager.GetSceneByName(cs.ResourceName);
+                        if (existingScene.IsValid() && existingScene.isLoaded)
+                            continue;
+                    }
+                }
+
+                _recentlyPlayedTimelines[item.Tid] = now;
+                _applyingRemote = true;
+                try
+                {
+                    TimelineManager.Instance.Play(item.Tid, null, null);
+                    _log.LogInfo($"[StorySync] Triggered remote Timeline tid={item.Tid}");
+                }
+                finally { _applyingRemote = false; }
+            }
+            catch { }
+        }
     }
 
     private void ProcessPendingRemoteScenarios(double now)
@@ -668,6 +718,8 @@ public sealed class StorySyncController
 
     public void NotifyTimelinePlayed(int tid)
     {
+        if (tid > 0)
+            _recentlyPlayedTimelines[tid] = Time.unscaledTimeAsDouble;
         if (_applyingRemote || _session == null || !_session.IsConnected || tid <= 0)
             return;
         var pkt = new TimelineSyncPacket { TimelineTid = tid, Action = 0 };
@@ -914,22 +966,33 @@ public sealed class StorySyncController
             case TimelineSyncPacket tl:
                 if (_session.Role == SessionRole.Host)
                     _session.BroadcastExcept(from, tl, DeliveryChannel.ReliableOrdered);
-                _applyingRemote = true;
                 try
                 {
                     if (tl.Action == 0 && tl.TimelineTid > 0)
                     {
-                        var cur = TimelineManager.Instance?.currentTimeline;
-                        if (cur == null || cur.TimelineID != tl.TimelineTid)
-                            TimelineManager.Instance?.Play(tl.TimelineTid, null, null);
+                        double now = Time.unscaledTimeAsDouble;
+                        if (!_recentlyPlayedTimelines.TryGetValue(tl.TimelineTid, out double lastAt) || now - lastAt >= 12.0)
+                        {
+                            var cur = TimelineManager.Instance?.currentTimeline;
+                            if (cur == null || cur.TimelineID != tl.TimelineTid)
+                            {
+                                // Defer slightly (1.5s in DR_Lobby_Entry, 0.75s elsewhere) so async LoadScene /
+                                // PlayableConditionChecker can start the same cutscene natively ONCE without ever
+                                // double-loading an AdditiveScene (which destroys singletons & causes a black screen!).
+                                string activeScene = SceneManager.GetActiveScene().name ?? string.Empty;
+                                double delay = activeScene == "DR_Lobby_Entry" ? 1.5 : 0.75;
+                                _pendingRemoteTimelines.Add((tl.TimelineTid, now + delay));
+                            }
+                        }
                     }
                     else if (tl.Action == 2)
                     {
-                        TimelineManager.Instance?.currentTimeline?.Skip();
+                        _applyingRemote = true;
+                        try { TimelineManager.Instance?.currentTimeline?.Skip(); }
+                        finally { _applyingRemote = false; }
                     }
                 }
                 catch { }
-                finally { _applyingRemote = false; }
                 break;
 
             case DialogueChoicePacket vote:
