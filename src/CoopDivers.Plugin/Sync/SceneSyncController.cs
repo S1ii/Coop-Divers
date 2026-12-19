@@ -37,8 +37,9 @@ public sealed class SceneSyncController
     private bool _applyingRemoteTransition;
     private bool _applyingClientRoadmap;
     private bool _bypassPartyGate;
-    private string _approvedHostSceneTarget = string.Empty;
-    private double _approvedHostSceneUntil;
+    private string _approvedLocalTravelTarget = string.Empty;
+    private double _approvedLocalTravelUntil;
+    private double _clientBoatCutsceneUntil;
     private int _inScenarioCutsceneTransition;
     private double _blackFadeStuckSince;
     private readonly HashSet<int> _hostRequestedAdditiveLayers = new();
@@ -49,17 +50,29 @@ public sealed class SceneSyncController
     private string _tempGateHint = string.Empty;
     private double _tempGateHintUntil;
 
-    // Native on-plaque badge cache (destroyed cleanly with their parent scene UI)
-    private readonly Dictionary<int, (GameObject Root, TextMeshProUGUI Label)> _plaqueBadges = new();
+    private sealed class InlineVoteTextState
+    {
+        public UIDataText DataText = null!;
+        public string BaseFallback = string.Empty;
+        public string AppliedSuffix = string.Empty;
+        public bool OrigAutoSize;
+        public float OrigFontSize;
+        public float OrigFontMin;
+        public float OrigFontMax;
+        public bool SavedFontProps;
+    }
+
+    // Inline native text modification cache (embeds " 1/2" directly inside MoveSceneElement._text / Dive button text!)
+    private readonly Dictionary<int, InlineVoteTextState> _inlineVoteTexts = new();
 
     public SceneRoadmapLedger Roadmap { get; } = new();
     public string ActiveSceneName => SceneManager.GetActiveScene().name ?? string.Empty;
     public bool IsApplyingRemoteTransition => _applyingRemoteTransition;
 
     /// <summary>
-    /// Top-center banner is ONLY used for temporary hints (e.g. "Finish dialogue first!") or underwater
-    /// return/boss votes where there is no persistent hub plaque on screen. Hub travel &amp; Dive counters
-    /// render directly on the native MoveScenePanel / LobbyStartGamePanelUI plaques!
+    /// Compact top-center status strip for temporary hints (e.g. "Finish dialogue first!") and active
+    /// party travel votes (so a teammate across the boat or underwater immediately sees where to go).
+    /// Individual destination plaques embed " 1/2" inline directly into the game's own button text!
     /// </summary>
     public string ActivePartyGateBanner
     {
@@ -71,7 +84,7 @@ public sealed class SceneSyncController
             if (_session == null || !_session.IsConnected || _session.Peers.Count <= 1)
                 return string.Empty;
 
-            if (Singleton<InGameManager>.hasInstance && _peerTravelVotes.Count > 0)
+            if (_peerTravelVotes.Count > 0)
             {
                 string? topKey = GetTopVotedTarget(out int count);
                 if (!string.IsNullOrEmpty(topKey) && count > 0)
@@ -117,7 +130,7 @@ public sealed class SceneSyncController
             {
                 var tr = GetTransitionForTarget(topKey);
                 ClearTravelVotes();
-                ExecuteHostTravel(topKey, tr);
+                BroadcastAndExecuteTravel(topKey, tr);
             }
         }
     }
@@ -201,7 +214,9 @@ public sealed class SceneSyncController
         if (!string.IsNullOrEmpty(current) && current != _lastReportedScene)
         {
             _lastReportedScene = current;
-            _plaqueBadges.Clear();
+            _inlineVoteTexts.Clear();
+            _approvedLocalTravelTarget = string.Empty;
+            _clientBoatCutsceneUntil = 0;
             ClearTravelVotes();
             _hostRequestedAdditiveLayers.Clear();
             FishSyncController.Instance?.ResetScene();
@@ -223,16 +238,18 @@ public sealed class SceneSyncController
             }
         }
 
-        // Apply deferred Client scene transition as soon as previous SceneLoader fade finishes
+        // Apply deferred Client scene transition once SceneLoader & synchronized boat departure finish
         if (_deferredClientTransition != null && _session.Role == SessionRole.Client)
         {
             var loader = Singleton<GlobalSceneLoader>.hasInstance
                 ? Singleton<GlobalSceneLoader>.Instance.sceneLoader
                 : UnityEngine.Object.FindFirstObjectByType<SceneLoader>();
-            if (loader != null && !loader.IsChangingScene)
+            bool waitingBoatCutscene = now < _clientBoatCutsceneUntil && IsClientLobbyMoveRunning();
+            if (loader != null && !loader.IsChangingScene && !waitingBoatCutscene)
             {
                 var queued = _deferredClientTransition;
                 _deferredClientTransition = null;
+                _clientBoatCutsceneUntil = 0;
                 ApplyClientSceneTransition(queued);
             }
         }
@@ -240,7 +257,7 @@ public sealed class SceneSyncController
         if (now - _lastPlaqueUiRefresh >= 0.20)
         {
             _lastPlaqueUiRefresh = now;
-            if (_peerTravelVotes.Count > 0 || _plaqueBadges.Count > 0)
+            if (_peerTravelVotes.Count > 0 || _inlineVoteTexts.Count > 0)
                 RefreshAllPlaqueBadges();
         }
 
@@ -255,133 +272,171 @@ public sealed class SceneSyncController
     }
 
     /// <summary>
-    /// Renders native pixel-art vote counters (1/2, 2/4) DIRECTLY ON:
-    /// 1. Each MoveSceneElement row inside MoveScenePanel (e.g. Суши-бар  1/2)
-    /// 2. The floating MoveScenePanel hub travel plaque itself (e.g. Суши-бар 1/2 — visible even before opening the list!)
-    /// 3. The Boat's "НЫРНУТЬ" button plaque (LobbyStartGamePanelUI: 1/2)
+    /// Embeds live party vote counters (" 1/2", " 2/4") INLINE directly inside the game's own native
+    /// UIDataText labels (MoveSceneElement._text such as "SUSHI 1/2" and LobbyStartGamePanelUI "НЫРНУТЬ 1/2")
+    /// with ZERO extra floating boxes or overlapping badges!
     /// </summary>
     private void RefreshAllPlaqueBadges()
     {
         if (_session == null || !_session.IsConnected || _session.Peers.Count <= 1)
         {
-            HideAllPlaqueBadges();
+            RestoreAllInlineVoteTexts();
             return;
         }
 
         int partySize = Math.Max(2, _session.Peers.Count);
         try
         {
-            // 1) MoveSceneElement rows + parent MoveScenePanel world plaque
+            // 1) MoveSceneElement rows -> embed " 1/2" inline inside _text (e.g. "SUSHI 1/2")
             var panels = UnityEngine.Object.FindObjectsByType<MoveScenePanel>(FindObjectsInactive.Include, FindObjectsSortMode.None);
             foreach (var panel in panels)
             {
                 if (panel == null) continue;
                 var elements = Traverse.Create(panel).Field("m_Elements").GetValue<List<MoveSceneElement>>();
-                string? panelSummary = null;
+                if (elements == null) continue;
 
-                if (elements != null)
+                foreach (var elem in elements)
                 {
-                    foreach (var elem in elements)
-                    {
-                        if (elem == null) continue;
-                        string key = MapMoveElementToKey(elem.Scene);
-                        int votes = CountVotesFor(key);
-                        if (votes > 0)
-                        {
-                            SetOrUpdatePlaqueBadge(elem.transform, $"({votes}/{partySize})",
-                                anchorMin: new Vector2(1f, 0.5f), anchorMax: new Vector2(1f, 0.5f),
-                                pivot: new Vector2(1f, 0.5f), anchoredPos: new Vector2(-10f, 0f),
-                                size: new Vector2(74f, 28f), fontSize: 18f);
+                    if (elem == null) continue;
+                    var uidata = Traverse.Create(elem).Field("_text").GetValue<UIDataText>();
+                    if (uidata == null) continue;
 
-                            string loc = FormatLocationName(key);
-                            panelSummary = panelSummary == null ? $"{loc} {votes}/{partySize}" : $"{panelSummary} | {loc} {votes}/{partySize}";
-                        }
-                        else
-                        {
-                            HidePlaqueBadge(elem.transform);
-                        }
-                    }
-                }
-
-                // Floating badge right on top of MoveScenePanel's icon so teammate immediately sees where to go!
-                if (!string.IsNullOrEmpty(panelSummary))
-                {
-                    SetOrUpdatePlaqueBadge(panel.transform, panelSummary,
-                        anchorMin: new Vector2(0.5f, 1f), anchorMax: new Vector2(0.5f, 1f),
-                        pivot: new Vector2(0.5f, 0f), anchoredPos: new Vector2(0f, 10f),
-                        size: new Vector2(220f, 34f), fontSize: 18f);
-                }
-                else
-                {
-                    HidePlaqueBadge(panel.transform);
+                    string key = MapMoveElementToKey(elem.Scene);
+                    int votes = CountVotesFor(key);
+                    string suffix = votes > 0 ? $" <color=#FFDA52>{votes}/{partySize}</color>" : string.Empty;
+                    ApplyInlineVoteSuffix(uidata, suffix);
                 }
             }
 
-            // 2) Boat "НЫРНУТЬ" plaque (LobbyStartGamePanelUI)
+            // 2) Boat "НЫРНУТЬ" / "DIVE" buttons -> embed " 1/2" inline inside the button's native UIDataText
             int diveVotes = CountVotesFor("DIVE");
             var divePanel = UnityEngine.Object.FindFirstObjectByType<LobbyStartGamePanelUI>(FindObjectsInactive.Include);
             if (divePanel != null)
             {
-                if (diveVotes > 0)
+                string diveSuffix = diveVotes > 0 ? $" {diveVotes}/{partySize}" : string.Empty;
+                if (divePanel.normalButton != null)
                 {
-                    SetOrUpdatePlaqueBadge(divePanel.transform,
-                        $"{UI.NativeCoopTheme.L("НЫРНУТЬ", "DIVE")} {diveVotes}/{partySize}",
-                        anchorMin: new Vector2(0.5f, 1f), anchorMax: new Vector2(0.5f, 1f),
-                        pivot: new Vector2(0.5f, 0f), anchoredPos: new Vector2(0f, 8f),
-                        size: new Vector2(170f, 34f), fontSize: 18f);
+                    foreach (var dt in divePanel.normalButton.GetComponentsInChildren<UIDataText>(true))
+                        ApplyInlineVoteSuffix(dt, diveSuffix);
                 }
-                else
+                if (divePanel.nightButton != null)
                 {
-                    HidePlaqueBadge(divePanel.transform);
+                    foreach (var dt in divePanel.nightButton.GetComponentsInChildren<UIDataText>(true))
+                        ApplyInlineVoteSuffix(dt, diveSuffix);
                 }
             }
         }
         catch { }
     }
 
-    private void SetOrUpdatePlaqueBadge(Transform parent, string text, Vector2 anchorMin, Vector2 anchorMax, Vector2 pivot, Vector2 anchoredPos, Vector2 size, float fontSize)
+    private void ApplyInlineVoteSuffix(UIDataText uidata, string suffix)
     {
-        if (parent == null) return;
-        int id = parent.GetInstanceID();
-        if (!_plaqueBadges.TryGetValue(id, out var entry) || entry.Root == null)
+        if (uidata == null) return;
+        int id = uidata.GetInstanceID();
+        var tmp = uidata.GetComponentInChildren<TMP_Text>(true);
+
+        if (!_inlineVoteTexts.TryGetValue(id, out var st))
         {
-            UI.NativeCoopTheme.EnsureSprites();
-            var bg = UI.NativeCoopTheme.CreateSlicedImage(parent, "CoopVotePlaqueBadge", UI.NativeCoopTheme.NameplatePillSprite);
-            bg.raycastTarget = false;
-            var cg = bg.gameObject.AddComponent<CanvasGroup>();
-            cg.ignoreParentGroups = true;
-            cg.blocksRaycasts = false;
-            var rt = bg.rectTransform;
-            rt.anchorMin = anchorMin;
-            rt.anchorMax = anchorMax;
-            rt.pivot = pivot;
-            rt.anchoredPosition = anchoredPos;
-            rt.sizeDelta = size;
+            if (string.IsNullOrEmpty(suffix))
+                return; // Never modified — leave 100% untouched!
 
-            var lbl = UI.NativeCoopTheme.CreateText(bg.transform, "Lbl", text, fontSize, UI.NativeCoopTheme.TextGold, TextAlignmentOptions.Center, FontStyles.Bold);
-            lbl.raycastTarget = false;
-            UI.NativeCoopTheme.StretchFill(lbl.rectTransform, 6f, 6f, 2f, 2f);
-
-            entry = (bg.gameObject, lbl);
-            _plaqueBadges[id] = entry;
+            st = new InlineVoteTextState
+            {
+                DataText = uidata,
+                BaseFallback = uidata.text != null ? (uidata.text.text ?? string.Empty) : (tmp != null ? (tmp.text ?? string.Empty) : string.Empty)
+            };
+            if (tmp != null)
+            {
+                st.OrigAutoSize = tmp.enableAutoSizing;
+                st.OrigFontSize = tmp.fontSize;
+                st.OrigFontMin = tmp.fontSizeMin;
+                st.OrigFontMax = tmp.fontSizeMax;
+                st.SavedFontProps = true;
+            }
+            _inlineVoteTexts[id] = st;
         }
-        entry.Root.SetActive(true);
-        entry.Label.text = text;
+
+        if (string.Equals(st.AppliedSuffix, suffix, StringComparison.Ordinal))
+            return;
+
+        st.AppliedSuffix = suffix;
+        if (string.IsNullOrEmpty(suffix))
+        {
+            uidata.SetOverride(null, refresh: true);
+            if (st.SavedFontProps && tmp != null)
+            {
+                tmp.enableAutoSizing = st.OrigAutoSize;
+                tmp.fontSizeMin = st.OrigFontMin;
+                tmp.fontSizeMax = st.OrigFontMax;
+                tmp.fontSize = st.OrigFontSize;
+            }
+            _inlineVoteTexts.Remove(id);
+            return;
+        }
+
+        string capturedSuffix = suffix;
+        string capturedFallback = st.BaseFallback;
+        uidata.SetOverride(key =>
+        {
+            string baseStr = !string.IsNullOrEmpty(key) ? key.ToDataText() : capturedFallback;
+            if (string.IsNullOrEmpty(baseStr)) baseStr = capturedFallback;
+            return baseStr + capturedSuffix;
+        }, refresh: true);
+
+        if (st.SavedFontProps && tmp != null)
+        {
+            float origSize = st.OrigFontSize > 4f ? st.OrigFontSize : 20f;
+            tmp.enableAutoSizing = true;
+            tmp.fontSizeMax = origSize;
+            tmp.fontSizeMin = Mathf.Max(10f, origSize * 0.68f);
+        }
     }
 
-    private void HidePlaqueBadge(Transform parent)
+    private void RestoreAllInlineVoteTexts()
     {
-        if (parent == null) return;
-        int id = parent.GetInstanceID();
-        if (_plaqueBadges.TryGetValue(id, out var entry) && entry.Root != null)
-            entry.Root.SetActive(false);
+        if (_inlineVoteTexts.Count == 0) return;
+        var list = _inlineVoteTexts.Values.ToList();
+        _inlineVoteTexts.Clear();
+        foreach (var st in list)
+        {
+            try
+            {
+                if (st.DataText == null) continue;
+                st.DataText.SetOverride(null, refresh: true);
+                var tmp = st.DataText.GetComponentInChildren<TMP_Text>(true);
+                if (st.SavedFontProps && tmp != null)
+                {
+                    tmp.enableAutoSizing = st.OrigAutoSize;
+                    tmp.fontSizeMin = st.OrigFontMin;
+                    tmp.fontSizeMax = st.OrigFontMax;
+                    tmp.fontSize = st.OrigFontSize;
+                }
+            }
+            catch { }
+        }
     }
 
-    private void HideAllPlaqueBadges()
+    private static bool IsClientLobbyMoveRunning()
     {
-        foreach (var kv in _plaqueBadges)
-            if (kv.Value.Root != null)
-                kv.Value.Root.SetActive(false);
+        try
+        {
+            if (!Singleton<LobbyManager>.hasInstance) return false;
+            return Traverse.Create(Singleton<LobbyManager>.Instance).Field("m_corMoveScene").GetValue() != null;
+        }
+        catch { return false; }
+    }
+
+    private static void ClearStaleGuideUiBeforeSceneChange()
+    {
+        try
+        {
+            if (Singleton<GlobalUI>.hasInstance && Singleton<GlobalUI>.Instance.guideHelper != null)
+            {
+                Singleton<GlobalUI>.Instance.guideHelper.HideGuideTextUI();
+                Singleton<GlobalUI>.Instance.guideHelper.HideGuidePointerUI();
+            }
+        }
+        catch { }
     }
 
     private static string MapMoveElementToKey(MoveSceneElement.SceneName scene) => scene switch
@@ -603,13 +658,19 @@ public sealed class SceneSyncController
         {
             if (_session.Role == SessionRole.Host)
             {
-                _approvedHostSceneTarget = targetKey;
-                _approvedHostSceneUntil = Time.unscaledTimeAsDouble + 10.0;
+                _approvedLocalTravelTarget = targetKey;
+                _approvedLocalTravelUntil = Time.unscaledTimeAsDouble + 12.0;
+                // Immediately notify all clients to run the exact same MoveSceneElement.OnClick() (boat animation + tutorial clear)!
+                _session.BroadcastAll(new StoryEventPacket
+                {
+                    Kind = 7,
+                    BundleId = $"{targetKey}|{(int)SceneTransitionType.GameTip}"
+                }, DeliveryChannel.ReliableOrdered);
             }
-            return true; // All players confirmed! Let MoveSceneElement.OnClick() run normally (hides panel & transitions)!
+            return true; // All players confirmed! Let MoveSceneElement.OnClick() run normally (hides panel, clears tutorial, sails boat)!
         }
 
-        // Not all ready yet -> tactile click sound, keep MoveScenePanel 100% open & interactive, show (1/2) on plaque!
+        // Not all ready yet -> tactile click sound, keep MoveScenePanel 100% open & interactive, show inline 1/2!
         try { SoundConfigManager.commonButtonClick?.PlaySound(); } catch { }
         RefreshAllPlaqueBadges();
         return false;
@@ -627,12 +688,23 @@ public sealed class SceneSyncController
             || sceneName == "DR_Title"
             || sceneName == ActiveSceneName;
         bool isScriptedScenarioMove = _inScenarioCutsceneTransition > 0;
-        bool isApprovedHostMove = _session.Role == SessionRole.Host
-            && !string.IsNullOrEmpty(_approvedHostSceneTarget)
-            && string.Equals(_approvedHostSceneTarget, sceneName, StringComparison.Ordinal)
-            && Time.unscaledTimeAsDouble < _approvedHostSceneUntil;
+        bool isApprovedTarget = !string.IsNullOrEmpty(_approvedLocalTravelTarget)
+            && string.Equals(_approvedLocalTravelTarget, sceneName, StringComparison.Ordinal)
+            && Time.unscaledTimeAsDouble < _approvedLocalTravelUntil;
+
+        // Client just finished its synchronized boat departure (EnterBoat) -> do NOT start a duplicate local load;
+        // wait for Host's SceneTransitionPacket (or let deferred transition run right now)!
+        if (_session.Role == SessionRole.Client && isApprovedTarget)
+        {
+            _approvedLocalTravelTarget = string.Empty;
+            _clientBoatCutsceneUntil = 0;
+            ClearStaleGuideUiBeforeSceneChange();
+            return false;
+        }
+
+        bool isApprovedHostMove = _session.Role == SessionRole.Host && isApprovedTarget;
         if (isApprovedHostMove)
-            _approvedHostSceneTarget = string.Empty;
+            _approvedLocalTravelTarget = string.Empty;
 
         if (_bypassPartyGate || isApprovedHostMove || Bootstrap.SilentBackgroundMode.IsActive || _session.Peers.Count <= 1 || isSystemOrTitle || isScriptedScenarioMove)
         {
@@ -663,6 +735,9 @@ public sealed class SceneSyncController
 
         if (_session.Settings.AllowSplitHubs && IsPeacefulHubScene(sceneName))
             return;
+
+        if (sceneName != ActiveSceneName)
+            ClearStaleGuideUiBeforeSceneChange();
 
         if (sceneName == "DR_Lobby_Entry"
             || ActiveSceneName.IndexOf("Title", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -793,7 +868,17 @@ public sealed class SceneSyncController
             return true;
 
         if (ToggleOrConfirmTravelVote("DIVE", SceneTransitionType.IngameMove, allowToggleOff: true))
+        {
+            if (_session.Role == SessionRole.Host)
+            {
+                _session.BroadcastAll(new StoryEventPacket
+                {
+                    Kind = 7,
+                    BundleId = $"DIVE|{(int)SceneTransitionType.IngameMove}"
+                }, DeliveryChannel.ReliableOrdered);
+            }
             return true;
+        }
 
         // Reset hold gauge & sound cleanly so holding Space doesn't spam StartGame() every frame!
         try { panel?.ReleaseStartGame(); } catch { }
@@ -906,6 +991,19 @@ public sealed class SceneSyncController
             return;
         }
 
+        if (ev.Kind == 7) // Host approved unanimous travel -> Client plays exact same departure/dive animation & tutorial cleanup!
+        {
+            if (_session.Role == SessionRole.Client)
+            {
+                var trType = SceneTransitionType.GameTip;
+                if (parts.Length >= 2 && int.TryParse(parts[1], out var parsedTr7))
+                    trType = (SceneTransitionType)parsedTr7;
+                ClearTravelVotes();
+                ExecuteClientApprovedTravel(targetKey, trType);
+            }
+            return;
+        }
+
         if (ev.Kind == 5) // Peer cast/switched vote for targetKey
         {
             if (StorySyncController.Instance != null && StorySyncController.Instance.IsAnyDialogueOrScenarioActive())
@@ -924,7 +1022,7 @@ public sealed class SceneSyncController
                 if (CountVotesFor(targetKey) >= required)
                 {
                     ClearTravelVotes();
-                    ExecuteHostTravel(targetKey, transition);
+                    BroadcastAndExecuteTravel(targetKey, transition);
                     return;
                 }
                 _session.BroadcastExcept(from, ev, DeliveryChannel.ReliableOrdered);
@@ -932,18 +1030,102 @@ public sealed class SceneSyncController
         }
     }
 
-    private void ExecuteHostTravel(string targetKey, SceneTransitionType transitionType)
+    private void BroadcastAndExecuteTravel(string targetKey, SceneTransitionType transitionType)
     {
         if (_session == null || _session.Role != SessionRole.Host) return;
-        _approvedHostSceneTarget = targetKey;
-        _approvedHostSceneUntil = Time.unscaledTimeAsDouble + 10.0;
+        _session.BroadcastAll(new StoryEventPacket
+        {
+            Kind = 7,
+            BundleId = $"{targetKey}|{(int)transitionType}"
+        }, DeliveryChannel.ReliableOrdered);
+        ExecuteHostTravel(targetKey, transitionType);
+    }
+
+    private static MoveSceneElement? FindMoveSceneElementForKey(string targetKey)
+    {
+        var panels = UnityEngine.Object.FindObjectsByType<MoveScenePanel>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+        foreach (var panel in panels)
+        {
+            if (panel == null) continue;
+            var elements = Traverse.Create(panel).Field("m_Elements").GetValue<List<MoveSceneElement>>();
+            if (elements == null) continue;
+            foreach (var elem in elements)
+            {
+                if (elem == null) continue;
+                if (string.Equals(MapMoveElementToKey(elem.Scene), targetKey, StringComparison.Ordinal))
+                {
+                    var unlock = Traverse.Create(elem).Field("unLock").GetValue<ContentsUnlockUI>();
+                    if (unlock != null && unlock.IsUnlock)
+                        return elem;
+                }
+            }
+        }
+        return null;
+    }
+
+    private void ExecuteClientApprovedTravel(string targetKey, SceneTransitionType transitionType)
+    {
+        _approvedLocalTravelTarget = targetKey;
+        _approvedLocalTravelUntil = Time.unscaledTimeAsDouble + 12.0;
         _bypassPartyGate = true;
         try
         {
-            // Close any open MoveScenePanel cleanly before transitioning
-            foreach (var mp in UnityEngine.Object.FindObjectsByType<MoveScenePanel>(FindObjectsInactive.Include, FindObjectsSortMode.None))
-                if (mp != null) mp.ShowList(false);
+            if (targetKey == "DIVE")
+            {
+                var divePanel = UnityEngine.Object.FindFirstObjectByType<LobbyStartGamePanelUI>(FindObjectsInactive.Include);
+                divePanel?.OnActiveStartButton(false);
+                if (Singleton<LobbyManager>.hasInstance && Singleton<LobbyManager>.Instance.lobbyPlayer != null)
+                {
+                    Singleton<LobbyManager>.Instance.SetInputLock(true);
+                    Singleton<LobbyManager>.Instance.lobbyPlayer.OnStartDiving();
+                }
+                return;
+            }
 
+            // Prefer invoking the real MoveSceneElement.OnClick() so unLock.Execute() runs BOTH
+            // tutorial cleanup (ProceedTutorial_Introduce_Bancho / GuideHelperPanel hide) AND the boat sail animation!
+            var elem = FindMoveSceneElementForKey(targetKey);
+            if (elem != null)
+            {
+                _clientBoatCutsceneUntil = Time.unscaledTimeAsDouble + 3.5;
+                elem.OnClick();
+                return;
+            }
+
+            // Fallback: play boat departure via LobbyManager if we are on the boat
+            var lobbyMgr = UnityEngine.Object.FindFirstObjectByType<LobbyManager>();
+            if (lobbyMgr != null)
+            {
+                _clientBoatCutsceneUntil = Time.unscaledTimeAsDouble + 3.5;
+                switch (targetKey)
+                {
+                    case "DR_SushiBar": lobbyMgr.OnMoveScene_SushiBar(); break;
+                    case "DR_SushiBar_Branch": lobbyMgr.OnMoveScene_SushiBarBranch(); break;
+                    case "DR_Farm": lobbyMgr.OnMoveScene_Farm(); break;
+                    case "DR_FishFarm": lobbyMgr.OnMoveScene_FishFarm(); break;
+                    case "DR_Dredge": lobbyMgr.OnMoveScene_Dredge(); break;
+                    case "DR_Jungle": lobbyMgr.OnMoveScene_Jungle(); break;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning($"[SceneSync] ExecuteClientApprovedTravel('{targetKey}') failed: {ex.Message}");
+        }
+        finally
+        {
+            _bypassPartyGate = false;
+        }
+    }
+
+    private void ExecuteHostTravel(string targetKey, SceneTransitionType transitionType)
+    {
+        if (_session == null || _session.Role != SessionRole.Host) return;
+        _approvedLocalTravelTarget = targetKey;
+        _approvedLocalTravelUntil = Time.unscaledTimeAsDouble + 12.0;
+        _bypassPartyGate = true;
+        try
+        {
             var loader = Singleton<GlobalSceneLoader>.hasInstance
                 ? Singleton<GlobalSceneLoader>.Instance.sceneLoader
                 : UnityEngine.Object.FindFirstObjectByType<SceneLoader>();
@@ -968,6 +1150,19 @@ public sealed class SceneSyncController
                 loader.GoToBossScene((EnumBossFishType)bossId, transitionType);
                 return;
             }
+
+            // CRITICAL: Invoke the real MoveSceneElement.OnClick() first so unLock.Execute() runs ALL native events
+            // (including ProceedTutorial_Introduce_Bancho which dismisses the "Press Space near arrow" guide banner
+            // AND LobbyManager.OnMoveScene_SushiBar which plays the boat sailing animation)!
+            var elem = FindMoveSceneElementForKey(targetKey);
+            if (elem != null)
+            {
+                elem.OnClick();
+                return;
+            }
+
+            foreach (var mp in UnityEngine.Object.FindObjectsByType<MoveScenePanel>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+                if (mp != null) mp.ShowList(false);
 
             if (loader == null) return;
             var lobbyMgr = UnityEngine.Object.FindFirstObjectByType<LobbyManager>();
@@ -1046,14 +1241,17 @@ public sealed class SceneSyncController
                 ? Singleton<GlobalSceneLoader>.Instance.sceneLoader
                 : UnityEngine.Object.FindFirstObjectByType<SceneLoader>();
             if (loader == null) return;
-            if (loader.IsChangingScene)
+            if (loader.IsChangingScene || (Time.unscaledTimeAsDouble < _clientBoatCutsceneUntil && IsClientLobbyMoveRunning()))
             {
                 _deferredClientTransition = tr;
-                _log.LogInfo($"[SceneSync] Client SceneLoader busy — queued transition to {tr.SceneName}");
+                _log.LogInfo($"[SceneSync] Client busy/sailing — queued transition to {tr.SceneName}");
                 return;
             }
             _applyingRemoteTransition = true;
+            _approvedLocalTravelTarget = string.Empty;
+            _clientBoatCutsceneUntil = 0;
             ClearTravelVotes();
+            ClearStaleGuideUiBeforeSceneChange();
             Bootstrap.CoopRuntimeBehaviour.Instance?.CloseLobbyModal();
             try
             {
