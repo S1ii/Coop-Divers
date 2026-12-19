@@ -1,16 +1,11 @@
 bin/
 obj/
-.vs/
+artifacts/
 *.user
 *.suo
+.vs/
+TestResults/
 *.log
-*.tmp
-artifacts/
-coverage/
-references/
-game/
-DAVE THE DIVER/
-*.zip
-*.7z
-*.rar
-*.nupkg
+tests/CoopDivers.E2E/screenshots/
+
+tests/CoopDivers.E2E/screenshots_dual/
