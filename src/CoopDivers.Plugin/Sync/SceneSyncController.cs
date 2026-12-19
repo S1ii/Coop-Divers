@@ -80,8 +80,8 @@ public sealed class SceneSyncController
                     string loc = FormatLocationName(topKey);
                     bool iVoted = _peerTravelVotes.TryGetValue(_session.LocalPeerId.Value, out var myVote) && myVote.TargetKey == topKey;
                     return iVoted
-                        ? UI.NativeCoopTheme.L($"Ожидание напарника: {loc} ({count}/{need})", $"Waiting for teammate: {loc} ({count}/{need})")
-                        : UI.NativeCoopTheme.L($"Напарник ждёт: {loc} ({count}/{need})", $"Teammate ready: {loc} ({count}/{need})");
+                        ? UI.CoopLocalization.F("fmt_travel_wait", loc, count, need)
+                        : UI.CoopLocalization.F("fmt_travel_ready", loc, count, need);
                 }
             }
             return string.Empty;
@@ -325,7 +325,7 @@ public sealed class SceneSyncController
                 if (diveVotes > 0)
                 {
                     SetOrUpdatePlaqueBadge(divePanel.transform,
-                        UI.NativeCoopTheme.L($"НЫРНУТЬ {diveVotes}/{partySize}", $"DIVE {diveVotes}/{partySize}"),
+                        $"{UI.NativeCoopTheme.L("НЫРНУТЬ", "DIVE")} {diveVotes}/{partySize}",
                         anchorMin: new Vector2(0.5f, 1f), anchorMax: new Vector2(0.5f, 1f),
                         pivot: new Vector2(0.5f, 0f), anchoredPos: new Vector2(0f, 8f),
                         size: new Vector2(170f, 34f), fontSize: 18f);
@@ -895,9 +895,11 @@ public sealed class SceneSyncController
         if (parts.Length >= 3 && int.TryParse(parts[2], out var parsedTr))
             transition = (SceneTransitionType)parsedTr;
 
-        if (ev.Kind == 6) // Peer toggled their own vote OFF
+        if (ev.Kind == 6) // Peer toggled their own vote OFF (or Host rejected due to active dialogue)
         {
             _peerTravelVotes.Remove(actor);
+            if (parts.Length >= 3 && parts[2] == "DLG" && actor == _session.LocalPeerId.Value)
+                ShowTempGateHint(UI.NativeCoopTheme.L("Напарник ещё в диалоге!", "Teammate is still in dialogue!"));
             if (_session.Role == SessionRole.Host)
                 _session.BroadcastExcept(from, ev, DeliveryChannel.ReliableOrdered);
             RefreshAllPlaqueBadges();
@@ -909,7 +911,7 @@ public sealed class SceneSyncController
             if (StorySyncController.Instance != null && StorySyncController.Instance.IsAnyDialogueOrScenarioActive())
             {
                 if (_session.Role == SessionRole.Host)
-                    _session.SendTo(from, new StoryEventPacket { Kind = 6, BundleId = $"{targetKey}|{actor}" }, DeliveryChannel.ReliableOrdered);
+                    _session.SendTo(from, new StoryEventPacket { Kind = 6, BundleId = $"{targetKey}|{actor}|DLG" }, DeliveryChannel.ReliableOrdered);
                 return;
             }
 
@@ -1214,4 +1216,62 @@ internal static class MoveSceneElementClickGatePatch
 {
     private static bool Prefix(MoveSceneElement __instance) =>
         SceneSyncController.Instance?.AllowMoveSceneElementClick(__instance) ?? true;
+}
+
+/// <summary>
+/// Quality-of-life fix for Dave the Diver's SaveLoadPopup: clicking an already-focused save slot
+/// (double-click / second click) OR clicking the bottom OK button now loads/saves with the mouse
+/// instead of requiring [Space] only!
+/// </summary>
+[HarmonyPatch(typeof(SaveLoadPopupCell), "OnPointerClick")]
+internal static class SaveLoadPopupCellMouseLoadPatch
+{
+    private static void Postfix(SaveLoadPopupCell __instance, IScrollerCellData prevFocused)
+    {
+        try
+        {
+            if (__instance == null || __instance.Data == null) return;
+            if (!ReferenceEquals(prevFocused, __instance.Data)) return;
+            if (__instance.parent is SaveLoadPopup popup)
+            {
+                var tr = Traverse.Create(popup);
+                if (tr.Field("m_CanDoAction").GetValue<bool>() && tr.Method("CanLoadOrSave").GetValue<bool>())
+                    tr.Method("OnOK").GetValue();
+            }
+        }
+        catch { }
+    }
+}
+
+[HarmonyPatch(typeof(SaveLoadPopup), nameof(SaveLoadPopup.Show), new Type[0])]
+internal static class SaveLoadPopupOkButtonMousePatch
+{
+    private static void Postfix(SaveLoadPopup __instance)
+    {
+        try
+        {
+            if (__instance == null) return;
+            var okGo = Traverse.Create(__instance).Field("m_ButtonOK").GetValue<GameObject>();
+            if (okGo == null) return;
+            if (okGo.GetComponent<Graphic>() == null)
+            {
+                var rayImg = okGo.AddComponent<Image>();
+                rayImg.color = new Color(1f, 1f, 1f, 0.001f);
+                rayImg.raycastTarget = true;
+            }
+            var btn = okGo.GetComponent<Button>() ?? okGo.AddComponent<Button>();
+            btn.onClick.RemoveAllListeners();
+            btn.onClick.AddListener(() =>
+            {
+                try
+                {
+                    var tr = Traverse.Create(__instance);
+                    if (tr.Field("m_CanDoAction").GetValue<bool>() && tr.Method("CanLoadOrSave").GetValue<bool>())
+                        tr.Method("OnOK").GetValue();
+                }
+                catch { }
+            });
+        }
+        catch { }
+    }
 }

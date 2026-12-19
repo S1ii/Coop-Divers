@@ -53,25 +53,11 @@ public static class NativeCoopTheme
     public static Sprite HudCardSprite { get; private set; } = null!;
     public static Sprite SolidWhiteSprite { get; private set; } = null!;
 
-    public static bool IsRussian
-    {
-        get
-        {
-            try
-            {
-                if (Singleton<DR.Save.SaveSystem>.hasInstance && Singleton<DR.Save.SaveSystem>.Instance.UserOptionManager != null)
-                {
-                    var lang = Singleton<DR.Save.SaveSystem>.Instance.UserOptionManager.CurrentLanguage.ToString();
-                    if (lang.IndexOf("Rus", StringComparison.OrdinalIgnoreCase) >= 0) return true;
-                    if (!string.IsNullOrEmpty(lang) && lang.IndexOf("Eng", StringComparison.OrdinalIgnoreCase) >= 0) return false;
-                }
-            }
-            catch { }
-            return Application.systemLanguage == SystemLanguage.Russian;
-        }
-    }
+    public static bool IsRussian => CoopLocalization.CurrentLanguage == DR.Save.Languages.Russian;
 
-    public static string L(string ru, string en) => IsRussian ? ru : en;
+    public static string L(string ru, string en) => CoopLocalization.LookupByEnglish(en, ru);
+
+    public static void InvalidateFontCache() => _cachedGameFont = null;
 
     public static TMP_FontAsset? GetGameFont()
     {

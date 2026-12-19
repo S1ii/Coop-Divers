@@ -78,6 +78,9 @@ public sealed class LobbyMenuUI
     private GameObject _hostControlsRoot = null!;
     private GameObject _hostTitleLaunchRow = null!;
     private Button _btnTitleContinue = null!;
+    private RectTransform _btnTitleContinueRect = null!;
+    private RectTransform _btnTitleNewRect = null!;
+    private RectTransform _btnTitleLoadRect = null!;
     private GameObject _hostInGameRow = null!;
     private GameObject _clientControlsRoot = null!;
     private TextMeshProUGUI _clientWaitHint = null!;
@@ -121,6 +124,7 @@ public sealed class LobbyMenuUI
     private double _lastUiRefresh;
     private int _activeTab;
     private bool _isVisible;
+    private DR.Save.Languages _lastLanguage;
 
     public bool IsVisible
     {
@@ -163,6 +167,7 @@ public sealed class LobbyMenuUI
     public LobbyMenuUI(CoopRuntimeBehaviour runtime)
     {
         _runtime = runtime;
+        _lastLanguage = CoopLocalization.CurrentLanguage;
         BuildRootCanvas();
     }
 
@@ -174,6 +179,13 @@ public sealed class LobbyMenuUI
                 IsVisible = !IsVisible;
             else if (IsVisible && Input.GetKeyDown(KeyCode.Escape))
                 IsVisible = false;
+        }
+
+        var curLang = CoopLocalization.CurrentLanguage;
+        if (curLang != _lastLanguage)
+        {
+            _lastLanguage = curLang;
+            HandleLanguageChanged();
         }
 
         if (_canvasRoot == null)
@@ -206,6 +218,54 @@ public sealed class LobbyMenuUI
 
     // Kept as a no-op so CoopRuntimeBehaviour.OnGUI doesn't render any legacy IMGUI
     public void OnGUI() { }
+
+    private void HandleLanguageChanged()
+    {
+        try
+        {
+            string savedName = _nameInput != null ? _nameInput.text : _runtime.DefaultPlayerName;
+            string savedLobbyId = _lobbyIdInput != null ? _lobbyIdInput.text : string.Empty;
+            string savedIp = _ipInput != null ? _ipInput.text : "127.0.0.1";
+            string savedPort = _portInput != null ? _portInput.text : ProtocolConstants.DefaultUdpPort.ToString();
+            string savedChat = _chatInput != null ? _chatInput.text : string.Empty;
+
+            NativeCoopTheme.InvalidateFontCache();
+            _fontRefreshedAfterLoad = false;
+
+            if (_canvasRoot != null)
+            {
+                UnityEngine.Object.Destroy(_canvasRoot);
+                _canvasRoot = null;
+            }
+            _partyRows.Clear();
+            _arrowPool.Clear();
+
+            BuildRootCanvas();
+
+            if (_nameInput != null && !string.IsNullOrEmpty(savedName)) _nameInput.text = savedName;
+            if (_lobbyIdInput != null) _lobbyIdInput.text = savedLobbyId;
+            if (_ipInput != null && !string.IsNullOrEmpty(savedIp)) _ipInput.text = savedIp;
+            if (_portInput != null && !string.IsNullOrEmpty(savedPort)) _portInput.text = savedPort;
+            if (_chatInput != null) _chatInput.text = savedChat;
+
+            ApplyActiveTabVisuals();
+            if (_isVisible) RefreshModalNow();
+
+            if (_injectedCoopButton != null)
+            {
+                string label = NativeCoopTheme.L("Кооператив", "Co-op");
+                if (_injectedCoopButton.nameText != null)
+                {
+                    _injectedCoopButton.nameText.SetOverride(_ => label);
+                    if (_injectedCoopButton.nameText.text != null)
+                        _injectedCoopButton.nameText.text.text = label;
+                }
+                foreach (var tmp in _injectedCoopButton.GetComponentsInChildren<TMP_Text>(true))
+                    tmp.text = label;
+            }
+        }
+        catch { }
+    }
 
     private void BuildRootCanvas()
     {
@@ -703,17 +763,20 @@ public sealed class LobbyMenuUI
         _btnTitleContinue = NativeCoopTheme.CreatePixelButton(titleLaunchRow, "BtnCoopContinue",
             NativeCoopTheme.L("Продолжить", "Continue"), 18f,
             () => _runtime.StartCoopContinue(), NativeCoopTheme.ButtonActiveSprite);
-        PlaceH(_btnTitleContinue.GetComponent<RectTransform>(), 0f, 0.36f);
+        _btnTitleContinueRect = _btnTitleContinue.GetComponent<RectTransform>();
+        PlaceH(_btnTitleContinueRect, 0f, 0.36f);
 
         var btnTitleNew = NativeCoopTheme.CreatePixelButton(titleLaunchRow, "BtnCoopNewGame",
             NativeCoopTheme.L("Новая игра", "New Game"), 18f,
             () => _runtime.StartCoopNewGame(), NativeCoopTheme.ButtonNormalSprite);
-        PlaceH(btnTitleNew.GetComponent<RectTransform>(), 0.38f, 0.68f);
+        _btnTitleNewRect = btnTitleNew.GetComponent<RectTransform>();
+        PlaceH(_btnTitleNewRect, 0.38f, 0.68f);
 
         var btnTitleLoad = NativeCoopTheme.CreatePixelButton(titleLaunchRow, "BtnCoopLoad",
             NativeCoopTheme.L("Загрузить", "Load"), 18f,
             () => _runtime.OpenCoopLoadSave(), NativeCoopTheme.ButtonNormalSprite);
-        PlaceH(btnTitleLoad.GetComponent<RectTransform>(), 0.70f, 1f);
+        _btnTitleLoadRect = btnTitleLoad.GetComponent<RectTransform>();
+        PlaceH(_btnTitleLoadRect, 0.70f, 1f);
 
         // In-game Host controls (shown once inside Boat / Blue Hole / SushiBar / Farm)
         var hRow1 = MakeRow(_hostControlsRoot.transform, "HostRow1", 0f, 42f);
@@ -924,7 +987,22 @@ public sealed class LobbyMenuUI
                 {
                     if (_hostTitleLaunchRow != null) _hostTitleLaunchRow.SetActive(onTitle);
                     if (_hostInGameRow != null) _hostInGameRow.SetActive(!onTitle);
-                    if (_btnTitleContinue != null) _btnTitleContinue.interactable = _runtime.CanContinueTitleSave();
+                    if (onTitle && _btnTitleContinue != null && _btnTitleContinueRect != null && _btnTitleNewRect != null && _btnTitleLoadRect != null)
+                    {
+                        bool canCont = _runtime.CanContinueTitleSave();
+                        _btnTitleContinue.gameObject.SetActive(canCont);
+                        if (canCont)
+                        {
+                            PlaceH(_btnTitleContinueRect, 0f, 0.36f);
+                            PlaceH(_btnTitleNewRect, 0.38f, 0.68f);
+                            PlaceH(_btnTitleLoadRect, 0.70f, 1f);
+                        }
+                        else
+                        {
+                            PlaceH(_btnTitleNewRect, 0f, 0.49f);
+                            PlaceH(_btnTitleLoadRect, 0.51f, 1f);
+                        }
+                    }
                     _pauseBtnText.text = _runtime.TimePause.GlobalPaused
                         ? NativeCoopTheme.L("Снять паузу", "Resume World")
                         : NativeCoopTheme.L("Пауза мира", "Pause World");
@@ -1064,9 +1142,9 @@ public sealed class LobbyMenuUI
         _downedBannerRoot.SetActive(downed);
         if (downed)
         {
-            _downedBannerText.text = NativeCoopTheme.L(
-                $"КИСЛОРОД НА ИСХОДЕ!\n<color=#F1F8FE>Напарник может подплыть и оживить вас ({_runtime.DiverSync.LocalDownedTimeRemaining:F0}с)</color>",
-                $"OUT OF OXYGEN — DOWNED!\n<color=#F1F8FE>Teammate can swim close to revive you ({_runtime.DiverSync.LocalDownedTimeRemaining:F0}s)</color>");
+            _downedBannerText.text = CoopLocalization.F(
+                "fmt_downed_banner",
+                _runtime.DiverSync.LocalDownedTimeRemaining.ToString("F0"));
         }
 
         // Co-op Lockstep Vote & Party Gate Banner (dialogue votes / dive ready / boat return)

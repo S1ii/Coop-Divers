@@ -191,9 +191,7 @@ public sealed class WorldSyncController
                 StateValue = 1,
                 Active = false
             }, DeliveryChannel.ReliableOrdered);
-            _session.SendChat(UI.NativeCoopTheme.L(
-                $"{myName} активировал {via} — возвращаемся на лодку!",
-                $"{myName} activated {via} — extracting party to Boat!"));
+            _session.SendChat(UI.CoopLocalization.F("fmt_escape_activated", myName, via));
         }
     }
 

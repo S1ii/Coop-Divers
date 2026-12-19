@@ -201,6 +201,25 @@ public sealed class StorySyncController
             ClearVotes();
         _wasDialoguePlaying = playing;
 
+        // Self-healing deadlock guard: if Host is waiting on Client's advance/skip vote while Client is NOT
+        // in any dialogue (e.g., Client finished 1 frame earlier), auto-confirm so Host is NEVER softlocked!
+        if (!playing && _session != null && _session.IsConnected && _session.Role == SessionRole.Client)
+        {
+            ushort myId = _session.LocalPeerId.Value;
+            if (_dialogueAdvanceVotes.Count > 0 && !_dialogueAdvanceVotes.Contains(myId))
+            {
+                _dialogueAdvanceVotes.Add(myId);
+                _session.SendTo(PeerId.Host, new DialogueChoicePacket { IsAdvanceVote = true, ChoiceIndex = myId }, DeliveryChannel.ReliableOrdered);
+                ClearVotes();
+            }
+            else if (_dialogueSkipVotes.Count > 0 && !_dialogueSkipVotes.Contains(myId))
+            {
+                _dialogueSkipVotes.Add(myId);
+                _session.SendTo(PeerId.Host, new DialogueChoicePacket { IsAdvanceVote = true, ChoiceIndex = -myId, BundleId = "SKIP" }, DeliveryChannel.ReliableOrdered);
+                ClearVotes();
+            }
+        }
+
         ProcessPendingRemoteScenarios(now);
         ProcessPendingRemoteSceneTimelines(now);
     }
@@ -315,17 +334,13 @@ public sealed class StorySyncController
             int total = Math.Max(baseTotal, Math.Max(_dialogueChoiceVotes.Count + (iVoted ? 0 : 1), 2));
             if (iVoted)
             {
-                ActiveVoteBanner = NativeCoopTheme.L(
-                    $"Ожидание выбора напарника (ваш выбор: #{myChoice + 1})... ({_dialogueChoiceVotes.Count}/{total})",
-                    $"Waiting for teammate's choice (you picked #{myChoice + 1})... ({_dialogueChoiceVotes.Count}/{total})");
+                ActiveVoteBanner = CoopLocalization.F("fmt_wait_choice", myChoice + 1, _dialogueChoiceVotes.Count, total);
             }
             else
             {
                 int otherPick = 0;
                 foreach (var kv in _dialogueChoiceVotes) { otherPick = kv.Value; break; }
-                ActiveVoteBanner = NativeCoopTheme.L(
-                    $"Напарник выбрал вариант #{otherPick + 1} — выберите свой ({_dialogueChoiceVotes.Count}/{total})",
-                    $"Teammate picked option #{otherPick + 1} — pick your choice ({_dialogueChoiceVotes.Count}/{total})");
+                ActiveVoteBanner = CoopLocalization.F("fmt_teammate_choice", otherPick + 1, _dialogueChoiceVotes.Count, total);
             }
             return;
         }
@@ -335,8 +350,8 @@ public sealed class StorySyncController
             bool iVoted = _dialogueSkipVotes.Contains(myId);
             int total = Math.Max(baseTotal, Math.Max(_dialogueSkipVotes.Count + (iVoted ? 0 : 1), 2));
             ActiveVoteBanner = iVoted
-                ? NativeCoopTheme.L($"Ожидание пропуска диалога... ({_dialogueSkipVotes.Count}/{total})", $"Waiting for dialogue skip... ({_dialogueSkipVotes.Count}/{total})")
-                : NativeCoopTheme.L($"Напарник хочет пропустить диалог ({_dialogueSkipVotes.Count}/{total})", $"Teammate wants to skip ({_dialogueSkipVotes.Count}/{total})");
+                ? CoopLocalization.F("fmt_wait_skip", _dialogueSkipVotes.Count, total)
+                : CoopLocalization.F("fmt_teammate_skip", _dialogueSkipVotes.Count, total);
             return;
         }
 
@@ -345,8 +360,8 @@ public sealed class StorySyncController
             bool iVoted = _dialogueAdvanceVotes.Contains(myId);
             int total = Math.Max(baseTotal, Math.Max(_dialogueAdvanceVotes.Count + (iVoted ? 0 : 1), 2));
             ActiveVoteBanner = iVoted
-                ? NativeCoopTheme.L($"Ожидание напарника... ({_dialogueAdvanceVotes.Count}/{total})", $"Waiting for teammate... ({_dialogueAdvanceVotes.Count}/{total})")
-                : NativeCoopTheme.L($"Напарник готов — нажмите [Space] ({_dialogueAdvanceVotes.Count}/{total})", $"Teammate ready — press [Space] ({_dialogueAdvanceVotes.Count}/{total})");
+                ? CoopLocalization.F("fmt_wait_teammate", _dialogueAdvanceVotes.Count, total)
+                : CoopLocalization.F("fmt_teammate_ready_space", _dialogueAdvanceVotes.Count, total);
             return;
         }
 
@@ -586,9 +601,7 @@ public sealed class StorySyncController
 
         if (counts.Count > 1)
         {
-            _session.SendChat(NativeCoopTheme.L(
-                $"Голоса разделились — принято единое решение: вариант #{winningChoice + 1}.",
-                $"Split vote resolved — unified choice: option #{winningChoice + 1}."));
+            _session.SendChat(CoopLocalization.F("fmt_split_choice", winningChoice + 1));
         }
 
         _session.BroadcastAll(new DialogueChoicePacket
@@ -729,24 +742,29 @@ public sealed class StorySyncController
                 return;
             }
 
-            // Advance Client cleanly step-by-step UNTIL Client is on the EXACT same (bundle, lineIdx, msgIdx) as Host!
-            for (int step = 0; step < 8; step++)
+            // Advance Client cleanly to match Host's exact line WITHOUT EVER overshooting across bundle boundaries!
+            for (int step = 0; step < 6; step++)
             {
                 var cur = CaptureDialogueState(dm);
                 if (!cur.Active) break;
 
                 if (hostActive)
                 {
-                    // Stop if we already reached or passed Host's exact line/sub-message (or switched to the target bundle)
                     if (!string.IsNullOrEmpty(targetBundle) && cur.BundleId == targetBundle)
                     {
+                        // Already at or past Host's exact line/sub-message -> STOP!
                         if (cur.LineIdx > targetLine) break;
                         if (cur.LineIdx == targetLine && (targetMsg < 0 || cur.MsgIdx >= targetMsg)) break;
                     }
-                    else if (!string.IsNullOrEmpty(targetBundle) && step > 0 && cur.BundleId == targetBundle)
+                    else if (step >= 1)
                     {
+                        // Different bundle (e.g. transitioning between bundles) -> NEVER advance more than 1 step!
                         break;
                     }
+                }
+                else if (step >= 2)
+                {
+                    break;
                 }
 
                 if (IsContinueDialogueNoOp(dm, out var activePanel)) break;
@@ -941,6 +959,17 @@ public sealed class StorySyncController
                     }
                     _session.BroadcastExcept(from, pkt, DeliveryChannel.ReliableOrdered);
                 }
+                else if (_session.Role == SessionRole.Client)
+                {
+                    bool clientInDlg = Singleton<DialogueManager>.hasInstance && IsDialogueActuallyActive(Singleton<DialogueManager>.Instance);
+                    if (!clientInDlg)
+                    {
+                        ushort myId = _session.LocalPeerId.Value;
+                        _session.SendTo(PeerId.Host, new DialogueChoicePacket { IsAdvanceVote = true, ChoiceIndex = -myId, BundleId = "SKIP" }, DeliveryChannel.ReliableOrdered);
+                        ClearVotes();
+                        return;
+                    }
+                }
             }
             else
             {
@@ -954,6 +983,17 @@ public sealed class StorySyncController
                         return;
                     }
                     _session.BroadcastExcept(from, pkt, DeliveryChannel.ReliableOrdered);
+                }
+                else if (_session.Role == SessionRole.Client)
+                {
+                    bool clientInDlg = Singleton<DialogueManager>.hasInstance && IsDialogueActuallyActive(Singleton<DialogueManager>.Instance);
+                    if (!clientInDlg)
+                    {
+                        ushort myId = _session.LocalPeerId.Value;
+                        _session.SendTo(PeerId.Host, new DialogueChoicePacket { IsAdvanceVote = true, ChoiceIndex = myId }, DeliveryChannel.ReliableOrdered);
+                        ClearVotes();
+                        return;
+                    }
                 }
             }
             RecomputeVoteBanner();
