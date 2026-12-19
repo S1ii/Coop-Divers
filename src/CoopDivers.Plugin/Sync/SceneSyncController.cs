@@ -1,23 +1,29 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using BepInEx.Logging;
+using Common.Contents;
+using Common.UI;
 using CoopDivers.Core.Protocol;
 using CoopDivers.Core.Session;
 using CoopDivers.Core.Transport;
 using CoopDivers.Core.World;
 using DR.AI;
 using HarmonyLib;
+using TMPro;
 using UnityEngine;
 using UnityEngine.SceneManagement;
+using UnityEngine.UI;
 
 namespace CoopDivers.Plugin.Sync;
 
 /// <summary>
 /// Synchronizes scene transitions, 100% deterministic Blue Hole additive roadmap generation
 /// (via SceneContext.BuildMapLayerData + BuildMapLayerDataByCheat), split-depth union layer
-/// retention, remote depth-layer preloading, and a UNIFIED PARTY TRAVEL READY-CHECK across ALL
-/// locations (Blue Hole Dive, Boat Return, Escape Pods/Mirrors, Sushi Bar, Branch, Farm,
-/// Fish Farm, Sea People Village, Boss Arenas, etc.) with instant [Y] Accept / [N] Decline!
+/// retention, remote depth-layer preloading, and a NATIVE ON-PLAQUE UNANIMOUS PARTY READY-CHECK
+/// across ALL locations (MoveScenePanel elements, Boat Dive button, Underwater Return, Escape Pods/Mirrors,
+/// Boss Arenas). Renders live (1/2) / (2/4) vote badges directly on the game's own plaques without ever
+/// hiding MoveScenePanel prematurely or locking player movement!
 /// </summary>
 public sealed class SceneSyncController
 {
@@ -27,6 +33,7 @@ public sealed class SceneSyncController
     private CoopSession? _session;
     private string _lastReportedScene = string.Empty;
     private double _lastLayerReportTime;
+    private double _lastPlaqueUiRefresh;
     private bool _applyingRemoteTransition;
     private bool _applyingClientRoadmap;
     private bool _bypassPartyGate;
@@ -36,19 +43,24 @@ public sealed class SceneSyncController
     private double _blackFadeStuckSince;
     private readonly HashSet<int> _hostRequestedAdditiveLayers = new();
 
-    // Unified party travel vote state (covers Dive, Boat Return, Sushi Bar, Farm, Fish Farm, Village, Boss Arena, etc.)
-    private string _pendingTravelKey = string.Empty;
-    private SceneTransitionType _pendingTravelTransition = SceneTransitionType.FadeOutIn;
-    private readonly HashSet<ushort> _pendingTravelPeers = new();
-    private double _pendingTravelExpiresAt;
+    // Per-peer travel vote: PeerId -> (TargetKey, TransitionType). Clean toggle on second click, no auto-vanish!
+    private readonly Dictionary<ushort, (string TargetKey, SceneTransitionType Transition)> _peerTravelVotes = new();
     private SceneTransitionPacket? _deferredClientTransition;
     private string _tempGateHint = string.Empty;
     private double _tempGateHintUntil;
+
+    // Native on-plaque badge cache (destroyed cleanly with their parent scene UI)
+    private readonly Dictionary<int, (GameObject Root, TextMeshProUGUI Label)> _plaqueBadges = new();
 
     public SceneRoadmapLedger Roadmap { get; } = new();
     public string ActiveSceneName => SceneManager.GetActiveScene().name ?? string.Empty;
     public bool IsApplyingRemoteTransition => _applyingRemoteTransition;
 
+    /// <summary>
+    /// Top-center banner is ONLY used for temporary hints (e.g. "Finish dialogue first!") or underwater
+    /// return/boss votes where there is no persistent hub plaque on screen. Hub travel &amp; Dive counters
+    /// render directly on the native MoveScenePanel / LobbyStartGamePanelUI plaques!
+    /// </summary>
     public string ActivePartyGateBanner
     {
         get
@@ -58,32 +70,19 @@ public sealed class SceneSyncController
                 return _tempGateHint;
             if (_session == null || !_session.IsConnected || _session.Peers.Count <= 1)
                 return string.Empty;
-            if (!string.IsNullOrEmpty(_pendingTravelKey) && _pendingTravelPeers.Count > 0)
+
+            if (Singleton<InGameManager>.hasInstance && _peerTravelVotes.Count > 0)
             {
-                int need = Math.Max(2, GetRequiredTravelVotes(_pendingTravelKey));
-                bool iReady = _pendingTravelPeers.Contains(_session.LocalPeerId.Value);
-                string loc = FormatLocationName(_pendingTravelKey);
-                if (iReady)
+                string? topKey = GetTopVotedTarget(out int count);
+                if (!string.IsNullOrEmpty(topKey) && count > 0)
                 {
-                    return UI.NativeCoopTheme.L(
-                        $"Ожидание напарника: {loc} ({_pendingTravelPeers.Count}/{need})  [N — отмена]",
-                        $"Waiting for teammate: {loc} ({_pendingTravelPeers.Count}/{need})  [N — cancel]");
+                    int need = Math.Max(2, GetRequiredTravelVotes(topKey));
+                    string loc = FormatLocationName(topKey);
+                    bool iVoted = _peerTravelVotes.TryGetValue(_session.LocalPeerId.Value, out var myVote) && myVote.TargetKey == topKey;
+                    return iVoted
+                        ? UI.NativeCoopTheme.L($"Ожидание напарника: {loc} ({count}/{need})", $"Waiting for teammate: {loc} ({count}/{need})")
+                        : UI.NativeCoopTheme.L($"Напарник ждёт: {loc} ({count}/{need})", $"Teammate ready: {loc} ({count}/{need})");
                 }
-                if (_pendingTravelKey == "DIVE")
-                {
-                    return UI.NativeCoopTheme.L(
-                        $"Напарник готов нырнуть — подойдите к краю лодки и нажмите «НЫРНУТЬ» ({_pendingTravelPeers.Count}/{need})",
-                        $"Teammate ready to dive — go to boat edge and press DIVE ({_pendingTravelPeers.Count}/{need})");
-                }
-                if (_pendingTravelKey == SceneLoader.k_SceneName_LobbyMain && Singleton<InGameManager>.hasInstance)
-                {
-                    return UI.NativeCoopTheme.L(
-                        $"Напарник ждёт возврата на лодку — всплывайте / активируйте капсулу ({_pendingTravelPeers.Count}/{need})",
-                        $"Teammate returning to Boat — surface or activate pod ({_pendingTravelPeers.Count}/{need})");
-                }
-                return UI.NativeCoopTheme.L(
-                    $"Напарник ждёт у перехода: {loc} — подойдите и активируйте ({_pendingTravelPeers.Count}/{need})",
-                    $"Teammate waiting at {loc} — go there and interact ({_pendingTravelPeers.Count}/{need})");
             }
             return string.Empty;
         }
@@ -100,7 +99,7 @@ public sealed class SceneSyncController
         _session = session;
         _lastReportedScene = string.Empty;
         _deferredClientTransition = null;
-        ClearTravelVote();
+        ClearTravelVotes();
         _hostRequestedAdditiveLayers.Clear();
         Roadmap.Clear();
     }
@@ -108,24 +107,25 @@ public sealed class SceneSyncController
     public void OnPeerLeft(PeerId peer)
     {
         Roadmap.RemovePeer(peer);
-        _pendingTravelPeers.Remove(peer.Value);
-        if (_session != null && _session.Role == SessionRole.Host && !string.IsNullOrEmpty(_pendingTravelKey))
+        _peerTravelVotes.Remove(peer.Value);
+        RefreshAllPlaqueBadges();
+
+        if (_session != null && _session.Role == SessionRole.Host && _peerTravelVotes.Count > 0)
         {
-            if (_session.Peers.Count <= 1 || _pendingTravelPeers.Count >= GetRequiredTravelVotes(_pendingTravelKey))
+            string? topKey = GetTopVotedTarget(out int count);
+            if (!string.IsNullOrEmpty(topKey) && count >= GetRequiredTravelVotes(topKey))
             {
-                string key = _pendingTravelKey;
-                var tr = _pendingTravelTransition;
-                ClearTravelVote();
-                ExecuteHostTravel(key, tr);
+                var tr = GetTransitionForTarget(topKey);
+                ClearTravelVotes();
+                ExecuteHostTravel(topKey, tr);
             }
         }
     }
 
-    private void ClearTravelVote()
+    private void ClearTravelVotes()
     {
-        _pendingTravelKey = string.Empty;
-        _pendingTravelPeers.Clear();
-        _pendingTravelExpiresAt = 0;
+        _peerTravelVotes.Clear();
+        RefreshAllPlaqueBadges();
     }
 
     private void ShowTempGateHint(string msg, double seconds = 3.5)
@@ -134,10 +134,46 @@ public sealed class SceneSyncController
         _tempGateHintUntil = Time.unscaledTimeAsDouble + seconds;
     }
 
+    private int CountVotesFor(string targetKey)
+    {
+        int n = 0;
+        foreach (var kv in _peerTravelVotes)
+            if (string.Equals(kv.Value.TargetKey, targetKey, StringComparison.Ordinal))
+                n++;
+        return n;
+    }
+
+    private string? GetTopVotedTarget(out int topCount)
+    {
+        topCount = 0;
+        string? best = null;
+        var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var kv in _peerTravelVotes)
+        {
+            counts.TryGetValue(kv.Value.TargetKey, out int c);
+            c++;
+            counts[kv.Value.TargetKey] = c;
+            if (c > topCount)
+            {
+                topCount = c;
+                best = kv.Value.TargetKey;
+            }
+        }
+        return best;
+    }
+
+    private SceneTransitionType GetTransitionForTarget(string targetKey)
+    {
+        foreach (var kv in _peerTravelVotes)
+            if (string.Equals(kv.Value.TargetKey, targetKey, StringComparison.Ordinal))
+                return kv.Value.Transition;
+        return SceneTransitionType.GameTip;
+    }
+
     private int GetRequiredTravelVotes(string targetKey)
     {
         if (_session == null || !_session.IsConnected) return 1;
-        if (targetKey == "DR_Lobby" && Singleton<InGameManager>.hasInstance)
+        if (targetKey == SceneLoader.k_SceneName_LobbyMain && Singleton<InGameManager>.hasInstance)
             return CountAliveDiversInDive();
         return Math.Max(1, _session.Peers.Count);
     }
@@ -165,9 +201,9 @@ public sealed class SceneSyncController
         if (!string.IsNullOrEmpty(current) && current != _lastReportedScene)
         {
             _lastReportedScene = current;
-            ClearTravelVote();
+            _plaqueBadges.Clear();
+            ClearTravelVotes();
             _hostRequestedAdditiveLayers.Clear();
-            // Clear stale fish/world/dialogue vote caches from the previous scene/dive!
             FishSyncController.Instance?.ResetScene();
             WorldSyncController.Instance?.OnSceneReset();
             StorySyncController.Instance?.OnSceneReset();
@@ -187,7 +223,7 @@ public sealed class SceneSyncController
             }
         }
 
-        // Apply deferred Client scene transition as soon as previous SceneLoader fade finishes (prevents dropped transitions!)
+        // Apply deferred Client scene transition as soon as previous SceneLoader fade finishes
         if (_deferredClientTransition != null && _session.Role == SessionRole.Client)
         {
             var loader = Singleton<GlobalSceneLoader>.hasInstance
@@ -201,22 +237,11 @@ public sealed class SceneSyncController
             }
         }
 
-        // Handle active party travel ready-check timeout and [N] cancel (both players must physically perform the same interaction!)
-        if (!string.IsNullOrEmpty(_pendingTravelKey))
+        if (now - _lastPlaqueUiRefresh >= 0.20)
         {
-            if (now >= _pendingTravelExpiresAt)
-            {
-                string expiredLoc = FormatLocationName(_pendingTravelKey);
-                ClearTravelVote();
-                ShowTempGateHint(UI.NativeCoopTheme.L($"Ожидание перехода ({expiredLoc}) истекло.", $"Travel wait ({expiredLoc}) timed out."));
-            }
-            else if (!Bootstrap.SilentBackgroundMode.IsActive && !(Bootstrap.CoopRuntimeBehaviour.Instance?.IsLobbyModalOpen ?? false))
-            {
-                if (Input.GetKeyDown(KeyCode.N))
-                {
-                    CancelPendingTravel(localInitiated: true);
-                }
-            }
+            _lastPlaqueUiRefresh = now;
+            if (_peerTravelVotes.Count > 0 || _plaqueBadges.Count > 0)
+                RefreshAllPlaqueBadges();
         }
 
         if (now - _lastLayerReportTime >= 0.5)
@@ -230,10 +255,147 @@ public sealed class SceneSyncController
     }
 
     /// <summary>
-    /// Safety recovery: if DialogueManager.dialogueFadeImage remains solid black (>0.9 alpha) for >3.5s
-    /// after a scene has already finished loading and no Timeline cutscene is running, fade it back out
-    /// so neither Host nor Client can EVER be left staring at a stuck black screen!
+    /// Renders native pixel-art vote counters (1/2, 2/4) DIRECTLY ON:
+    /// 1. Each MoveSceneElement row inside MoveScenePanel (e.g. Суши-бар  1/2)
+    /// 2. The floating MoveScenePanel hub travel plaque itself (e.g. Суши-бар 1/2 — visible even before opening the list!)
+    /// 3. The Boat's "НЫРНУТЬ" button plaque (LobbyStartGamePanelUI: 1/2)
     /// </summary>
+    private void RefreshAllPlaqueBadges()
+    {
+        if (_session == null || !_session.IsConnected || _session.Peers.Count <= 1)
+        {
+            HideAllPlaqueBadges();
+            return;
+        }
+
+        int partySize = Math.Max(2, _session.Peers.Count);
+        try
+        {
+            // 1) MoveSceneElement rows + parent MoveScenePanel world plaque
+            var panels = UnityEngine.Object.FindObjectsByType<MoveScenePanel>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+            foreach (var panel in panels)
+            {
+                if (panel == null) continue;
+                var elements = Traverse.Create(panel).Field("m_Elements").GetValue<List<MoveSceneElement>>();
+                string? panelSummary = null;
+
+                if (elements != null)
+                {
+                    foreach (var elem in elements)
+                    {
+                        if (elem == null) continue;
+                        string key = MapMoveElementToKey(elem.Scene);
+                        int votes = CountVotesFor(key);
+                        if (votes > 0)
+                        {
+                            SetOrUpdatePlaqueBadge(elem.transform, $"({votes}/{partySize})",
+                                anchorMin: new Vector2(1f, 0.5f), anchorMax: new Vector2(1f, 0.5f),
+                                pivot: new Vector2(1f, 0.5f), anchoredPos: new Vector2(-10f, 0f),
+                                size: new Vector2(74f, 28f), fontSize: 18f);
+
+                            string loc = FormatLocationName(key);
+                            panelSummary = panelSummary == null ? $"{loc} {votes}/{partySize}" : $"{panelSummary} | {loc} {votes}/{partySize}";
+                        }
+                        else
+                        {
+                            HidePlaqueBadge(elem.transform);
+                        }
+                    }
+                }
+
+                // Floating badge right on top of MoveScenePanel's icon so teammate immediately sees where to go!
+                if (!string.IsNullOrEmpty(panelSummary))
+                {
+                    SetOrUpdatePlaqueBadge(panel.transform, panelSummary,
+                        anchorMin: new Vector2(0.5f, 1f), anchorMax: new Vector2(0.5f, 1f),
+                        pivot: new Vector2(0.5f, 0f), anchoredPos: new Vector2(0f, 10f),
+                        size: new Vector2(220f, 34f), fontSize: 18f);
+                }
+                else
+                {
+                    HidePlaqueBadge(panel.transform);
+                }
+            }
+
+            // 2) Boat "НЫРНУТЬ" plaque (LobbyStartGamePanelUI)
+            int diveVotes = CountVotesFor("DIVE");
+            var divePanel = UnityEngine.Object.FindFirstObjectByType<LobbyStartGamePanelUI>(FindObjectsInactive.Include);
+            if (divePanel != null)
+            {
+                if (diveVotes > 0)
+                {
+                    SetOrUpdatePlaqueBadge(divePanel.transform,
+                        UI.NativeCoopTheme.L($"НЫРНУТЬ {diveVotes}/{partySize}", $"DIVE {diveVotes}/{partySize}"),
+                        anchorMin: new Vector2(0.5f, 1f), anchorMax: new Vector2(0.5f, 1f),
+                        pivot: new Vector2(0.5f, 0f), anchoredPos: new Vector2(0f, 8f),
+                        size: new Vector2(170f, 34f), fontSize: 18f);
+                }
+                else
+                {
+                    HidePlaqueBadge(divePanel.transform);
+                }
+            }
+        }
+        catch { }
+    }
+
+    private void SetOrUpdatePlaqueBadge(Transform parent, string text, Vector2 anchorMin, Vector2 anchorMax, Vector2 pivot, Vector2 anchoredPos, Vector2 size, float fontSize)
+    {
+        if (parent == null) return;
+        int id = parent.GetInstanceID();
+        if (!_plaqueBadges.TryGetValue(id, out var entry) || entry.Root == null)
+        {
+            UI.NativeCoopTheme.EnsureSprites();
+            var bg = UI.NativeCoopTheme.CreateSlicedImage(parent, "CoopVotePlaqueBadge", UI.NativeCoopTheme.NameplatePillSprite);
+            bg.raycastTarget = false;
+            var cg = bg.gameObject.AddComponent<CanvasGroup>();
+            cg.ignoreParentGroups = true;
+            cg.blocksRaycasts = false;
+            var rt = bg.rectTransform;
+            rt.anchorMin = anchorMin;
+            rt.anchorMax = anchorMax;
+            rt.pivot = pivot;
+            rt.anchoredPosition = anchoredPos;
+            rt.sizeDelta = size;
+
+            var lbl = UI.NativeCoopTheme.CreateText(bg.transform, "Lbl", text, fontSize, UI.NativeCoopTheme.TextGold, TextAlignmentOptions.Center, FontStyles.Bold);
+            lbl.raycastTarget = false;
+            UI.NativeCoopTheme.StretchFill(lbl.rectTransform, 6f, 6f, 2f, 2f);
+
+            entry = (bg.gameObject, lbl);
+            _plaqueBadges[id] = entry;
+        }
+        entry.Root.SetActive(true);
+        entry.Label.text = text;
+    }
+
+    private void HidePlaqueBadge(Transform parent)
+    {
+        if (parent == null) return;
+        int id = parent.GetInstanceID();
+        if (_plaqueBadges.TryGetValue(id, out var entry) && entry.Root != null)
+            entry.Root.SetActive(false);
+    }
+
+    private void HideAllPlaqueBadges()
+    {
+        foreach (var kv in _plaqueBadges)
+            if (kv.Value.Root != null)
+                kv.Value.Root.SetActive(false);
+    }
+
+    private static string MapMoveElementToKey(MoveSceneElement.SceneName scene) => scene switch
+    {
+        MoveSceneElement.SceneName.Lobby => "DR_Lobby",
+        MoveSceneElement.SceneName.SuShi => "DR_SushiBar",
+        MoveSceneElement.SceneName.Farm => "DR_Farm",
+        MoveSceneElement.SceneName.FishFarm => "DR_FishFarm",
+        MoveSceneElement.SceneName.SushiBranch => "DR_SushiBar_Branch",
+        MoveSceneElement.SceneName.Dredge => "DR_Dredge",
+        MoveSceneElement.SceneName.Jungle => "DR_Jungle",
+        _ => string.Empty
+    };
+
     private void RecoverStuckBlackFade(double now)
     {
         try
@@ -272,25 +434,6 @@ public sealed class SceneSyncController
 
     public void EnterScenarioCutsceneTransition() => _inScenarioCutsceneTransition++;
     public void ExitScenarioCutsceneTransition() => _inScenarioCutsceneTransition = Math.Max(0, _inScenarioCutsceneTransition - 1);
-
-    private void CancelPendingTravel(bool localInitiated)
-    {
-        if (string.IsNullOrEmpty(_pendingTravelKey) || _session == null) return;
-        string key = _pendingTravelKey;
-        string loc = FormatLocationName(key);
-        ClearTravelVote();
-
-        if (localInitiated)
-        {
-            ushort myId = _session.LocalPeerId.Value;
-            var pkt = new StoryEventPacket { Kind = 6, BundleId = $"{key}|{myId}" };
-            if (_session.Role == SessionRole.Host)
-                _session.BroadcastAll(pkt, DeliveryChannel.ReliableOrdered);
-            else
-                _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
-        }
-        ShowTempGateHint(UI.NativeCoopTheme.L($"Переход ({loc}) отменён.", $"Travel to {loc} declined."));
-    }
 
     private void EnsureHostLoadsRemoteDepthLayers()
     {
@@ -373,7 +516,7 @@ public sealed class SceneSyncController
             ctx.BuildMapLayerDataByCheat(Roadmap.OrderedLayers.GetEnumerator());
             UnityEngine.Random.InitState(Roadmap.FishSpawnSeed);
             _log.LogInfo($"[SceneSync] Built exact Host Blue Hole map ({Roadmap.OrderedLayers.Count} layers, seed={Roadmap.FishSpawnSeed}).");
-            return false; // Skip client random generation!
+            return false;
         }
         catch (Exception ex)
         {
@@ -424,9 +567,54 @@ public sealed class SceneSyncController
     }
 
     /// <summary>
-    /// Unified gate for ALL manual location transitions via SceneLoader.ChangeSceneAsync
-    /// (Sushi Bar, Branch, Farm, Fish Farm, Sea People Village, Boat, Dredge, etc.).
+    /// Intercepts MoveSceneElement.OnClick() BEFORE parent.Hide() runs!
+    /// Never hides MoveScenePanel or locks movement while waiting 1/2 — instead renders (1/2) directly on
+    /// the destination plaque and lets clicking the same row toggle your vote off or Esc close the list freely!
     /// </summary>
+    public bool AllowMoveSceneElementClick(MoveSceneElement element)
+    {
+        if (_bypassPartyGate || _applyingRemoteTransition || Bootstrap.SilentBackgroundMode.IsActive
+            || _session == null || !_session.IsConnected || _session.Peers.Count <= 1 || element == null)
+            return true;
+
+        // If base game's checkers or unlock would reject this click anyway, let base game handle it cleanly
+        try
+        {
+            var tr = Traverse.Create(element);
+            if (tr.Field("m_Checker").GetValue() is System.Collections.IEnumerable checkers)
+            {
+                foreach (var c in checkers)
+                {
+                    if (c != null && !Traverse.Create(c).Method("Check").GetValue<bool>())
+                        return true;
+                }
+            }
+            var unlock = tr.Field("unLock").GetValue<ContentsUnlockUI>();
+            if (unlock == null || !unlock.IsUnlock)
+                return true;
+        }
+        catch { }
+
+        string targetKey = MapMoveElementToKey(element.Scene);
+        if (string.IsNullOrEmpty(targetKey))
+            return true;
+
+        if (ToggleOrConfirmTravelVote(targetKey, SceneTransitionType.GameTip, allowToggleOff: true))
+        {
+            if (_session.Role == SessionRole.Host)
+            {
+                _approvedHostSceneTarget = targetKey;
+                _approvedHostSceneUntil = Time.unscaledTimeAsDouble + 10.0;
+            }
+            return true; // All players confirmed! Let MoveSceneElement.OnClick() run normally (hides panel & transitions)!
+        }
+
+        // Not all ready yet -> tactile click sound, keep MoveScenePanel 100% open & interactive, show (1/2) on plaque!
+        try { SoundConfigManager.commonButtonClick?.PlaySound(); } catch { }
+        RefreshAllPlaqueBadges();
+        return false;
+    }
+
     public bool AllowOrSyncChangeScene(string sceneName, SceneTransitionType transitionType)
     {
         if (_applyingRemoteTransition || _session == null || !_session.IsConnected)
@@ -434,14 +622,11 @@ public sealed class SceneSyncController
         if (string.IsNullOrEmpty(sceneName) || sceneName == SceneLoader.k_SceneName_EmptyScene)
             return true;
 
-        // Title -> Campaign entry, LobbyEntry, Title return, E2E silent runs, or true scripted ScenarioManager cutscene transitions bypass the manual travel gate!
-        // Manual player clicks (GoToSushiBar, GoToFarm, GoToFishFarm, GoToLobby, Village doors, etc.) ALWAYS require BOTH players!
         bool isSystemOrTitle = ActiveSceneName.IndexOf("Title", StringComparison.OrdinalIgnoreCase) >= 0
             || sceneName == "DR_Lobby_Entry"
             || sceneName == "DR_Title"
             || sceneName == ActiveSceneName;
         bool isScriptedScenarioMove = _inScenarioCutsceneTransition > 0;
-
         bool isApprovedHostMove = _session.Role == SessionRole.Host
             && !string.IsNullOrEmpty(_approvedHostSceneTarget)
             && string.Equals(_approvedHostSceneTarget, sceneName, StringComparison.Ordinal)
@@ -456,8 +641,7 @@ public sealed class SceneSyncController
             return true;
         }
 
-        // Manual location switch in multiplayer -> require unanimous party confirmation!
-        if (RequestOrConfirmTravel(sceneName, transitionType))
+        if (ToggleOrConfirmTravelVote(sceneName, transitionType, allowToggleOff: true))
         {
             if (_session.Role == SessionRole.Host)
                 OnHostInitiatedSceneChange(sceneName, transitionType);
@@ -473,7 +657,6 @@ public sealed class SceneSyncController
         if (string.IsNullOrEmpty(sceneName) || sceneName == SceneLoader.k_SceneName_EmptyScene)
             return;
 
-        // Never broadcast a scene transition to Clients if Host's SceneLoader is still busy transitioning
         var activeLoader = Singleton<GlobalSceneLoader>.hasInstance ? Singleton<GlobalSceneLoader>.Instance.sceneLoader : null;
         if (activeLoader != null && activeLoader.IsChangingScene)
             return;
@@ -481,8 +664,6 @@ public sealed class SceneSyncController
         if (_session.Settings.AllowSplitHubs && IsPeacefulHubScene(sceneName))
             return;
 
-        // Push Host's live SaveData BEFORE ordering the scene transition so Clients ALWAYS receive
-        // initialized NewGame/Continue GameSave (gold, missions, tutorialStep, costumes) before Awake/Start!
         if (sceneName == "DR_Lobby_Entry"
             || ActiveSceneName.IndexOf("Title", StringComparison.OrdinalIgnoreCase) >= 0)
         {
@@ -563,7 +744,7 @@ public sealed class SceneSyncController
         string targetKey = $"BOSS:{(int)bossType}";
         if (!_bypassPartyGate && !Bootstrap.SilentBackgroundMode.IsActive && _session.Peers.Count > 1)
         {
-            if (!RequestOrConfirmTravel(targetKey, transitionType))
+            if (!ToggleOrConfirmTravelVote(targetKey, transitionType, allowToggleOff: false))
                 return false;
         }
 
@@ -605,43 +786,19 @@ public sealed class SceneSyncController
         finally { _applyingRemoteTransition = false; }
     }
 
-    public bool AllowLobbyMoveScene(string methodName)
-    {
-        if (_bypassPartyGate || _applyingRemoteTransition || Bootstrap.SilentBackgroundMode.IsActive
-            || _session == null || !_session.IsConnected || _session.Peers.Count <= 1)
-            return true;
-
-        string targetKey = methodName switch
-        {
-            nameof(LobbyManager.OnMoveScene_SushiBar) => "DR_SushiBar",
-            nameof(LobbyManager.OnMoveScene_SushiBarBranch) => "DR_SushiBar_Branch",
-            nameof(LobbyManager.OnMoveScene_Farm) => "DR_Farm",
-            nameof(LobbyManager.OnMoveScene_FishFarm) => "DR_FishFarm",
-            nameof(LobbyManager.OnMoveScene_Dredge) => "DR_Dredge",
-            _ => string.Empty
-        };
-        if (string.IsNullOrEmpty(targetKey))
-            return true;
-
-        if (RequestOrConfirmTravel(targetKey, SceneTransitionType.GameTip))
-        {
-            if (_session.Role == SessionRole.Host)
-            {
-                _approvedHostSceneTarget = targetKey;
-                _approvedHostSceneUntil = Time.unscaledTimeAsDouble + 10.0;
-            }
-            return true;
-        }
-        return false;
-    }
-
     public bool AllowDiveStart(LobbyStartGamePanelUI? panel)
     {
         if (_bypassPartyGate || _applyingRemoteTransition || Bootstrap.SilentBackgroundMode.IsActive
             || _session == null || !_session.IsConnected || _session.Peers.Count <= 1)
             return true;
 
-        return RequestOrConfirmTravel("DIVE", SceneTransitionType.IngameMove);
+        if (ToggleOrConfirmTravelVote("DIVE", SceneTransitionType.IngameMove, allowToggleOff: true))
+            return true;
+
+        // Reset hold gauge & sound cleanly so holding Space doesn't spam StartGame() every frame!
+        try { panel?.ReleaseStartGame(); } catch { }
+        RefreshAllPlaqueBadges();
+        return false;
     }
 
     public bool AllowOrSyncReturnToLobby(bool isPlayerDead)
@@ -656,12 +813,12 @@ public sealed class SceneSyncController
 
         if (isPlayerDead && CountAliveDiversInDive() <= 1 && _session.Role == SessionRole.Host)
         {
-            ClearTravelVote();
+            ClearTravelVotes();
             OnHostInitiatedSceneChange(SceneLoader.k_SceneName_LobbyMain, SceneTransitionType.FadeOutIn);
             return true;
         }
 
-        if (RequestOrConfirmTravel(SceneLoader.k_SceneName_LobbyMain, SceneTransitionType.FadeOutIn))
+        if (ToggleOrConfirmTravelVote(SceneLoader.k_SceneName_LobbyMain, SceneTransitionType.FadeOutIn, allowToggleOff: false))
         {
             if (_session.Role == SessionRole.Host)
                 OnHostInitiatedSceneChange(SceneLoader.k_SceneName_LobbyMain, SceneTransitionType.FadeOutIn);
@@ -670,11 +827,7 @@ public sealed class SceneSyncController
         return false;
     }
 
-    /// <summary>
-    /// Core unanimous party ready-check for EVERY location change (Dive, Boat, Sushi Bar, Farm, Village, Boss Arena).
-    /// Returns true ONLY on Host when all required peers have confirmed; otherwise opens/updates the vote banner.
-    /// </summary>
-    private bool RequestOrConfirmTravel(string targetKey, SceneTransitionType transitionType)
+    private bool ToggleOrConfirmTravelVote(string targetKey, SceneTransitionType transitionType, bool allowToggleOff)
     {
         if (_session == null || !_session.IsConnected || _session.Peers.Count <= 1)
             return true;
@@ -685,24 +838,32 @@ public sealed class SceneSyncController
             return false;
         }
 
-        // If switching to a different travel target, reset the old vote cleanly
-        if (!string.Equals(_pendingTravelKey, targetKey, StringComparison.Ordinal))
-        {
-            _pendingTravelKey = targetKey;
-            _pendingTravelTransition = transitionType;
-            _pendingTravelPeers.Clear();
-        }
-        _pendingTravelExpiresAt = Time.unscaledTimeAsDouble + 25.0;
-
         ushort myId = _session.LocalPeerId.Value;
-        _pendingTravelPeers.Add(myId);
+
+        // Clicking the SAME destination you already voted for cleanly cancels your vote (no [N] hotkey needed!)
+        if (allowToggleOff && _peerTravelVotes.TryGetValue(myId, out var existing) && string.Equals(existing.TargetKey, targetKey, StringComparison.Ordinal))
+        {
+            _peerTravelVotes.Remove(myId);
+            var cancelPkt = new StoryEventPacket { Kind = 6, BundleId = $"{targetKey}|{myId}" };
+            if (_session.Role == SessionRole.Host)
+                _session.BroadcastAll(cancelPkt, DeliveryChannel.ReliableOrdered);
+            else
+                _session.SendTo(PeerId.Host, cancelPkt, DeliveryChannel.ReliableOrdered);
+            RefreshAllPlaqueBadges();
+            return false;
+        }
+
+        _peerTravelVotes[myId] = (targetKey, transitionType);
+        RefreshAllPlaqueBadges();
 
         int required = GetRequiredTravelVotes(targetKey);
+        int votes = CountVotesFor(targetKey);
+
         if (_session.Role == SessionRole.Host)
         {
-            if (_pendingTravelPeers.Count >= required)
+            if (votes >= required)
             {
-                ClearTravelVote();
+                ClearTravelVotes();
                 return true;
             }
             _session.BroadcastAll(new StoryEventPacket
@@ -713,7 +874,6 @@ public sealed class SceneSyncController
             return false;
         }
 
-        // Client votes/requests -> Host executes for the entire party once everyone agrees!
         _session.SendTo(PeerId.Host, new StoryEventPacket
         {
             Kind = 5,
@@ -731,43 +891,37 @@ public sealed class SceneSyncController
         ushort actor = from.Value;
         if (parts.Length >= 2 && ushort.TryParse(parts[1], out var parsedActor))
             actor = parsedActor;
-        var transition = SceneTransitionType.FadeOutIn;
+        var transition = SceneTransitionType.GameTip;
         if (parts.Length >= 3 && int.TryParse(parts[2], out var parsedTr))
             transition = (SceneTransitionType)parsedTr;
 
-        if (ev.Kind == 6) // Cancel / Decline
+        if (ev.Kind == 6) // Peer toggled their own vote OFF
         {
+            _peerTravelVotes.Remove(actor);
             if (_session.Role == SessionRole.Host)
                 _session.BroadcastExcept(from, ev, DeliveryChannel.ReliableOrdered);
-            if (string.IsNullOrEmpty(_pendingTravelKey) || _pendingTravelKey == targetKey)
-                CancelPendingTravel(localInitiated: false);
+            RefreshAllPlaqueBadges();
             return;
         }
 
-        if (ev.Kind == 5) // Travel Ready / Accept
+        if (ev.Kind == 5) // Peer cast/switched vote for targetKey
         {
             if (StorySyncController.Instance != null && StorySyncController.Instance.IsAnyDialogueOrScenarioActive())
             {
                 if (_session.Role == SessionRole.Host)
-                    _session.SendTo(from, new StoryEventPacket { Kind = 6, BundleId = $"{targetKey}|{PeerId.Host.Value}" }, DeliveryChannel.ReliableOrdered);
+                    _session.SendTo(from, new StoryEventPacket { Kind = 6, BundleId = $"{targetKey}|{actor}" }, DeliveryChannel.ReliableOrdered);
                 return;
             }
 
-            if (!string.Equals(_pendingTravelKey, targetKey, StringComparison.Ordinal))
-            {
-                _pendingTravelKey = targetKey;
-                _pendingTravelTransition = transition;
-                _pendingTravelPeers.Clear();
-            }
-            _pendingTravelPeers.Add(actor);
-            _pendingTravelExpiresAt = Time.unscaledTimeAsDouble + 25.0;
+            _peerTravelVotes[actor] = (targetKey, transition);
+            RefreshAllPlaqueBadges();
 
             if (_session.Role == SessionRole.Host)
             {
                 int required = GetRequiredTravelVotes(targetKey);
-                if (_pendingTravelPeers.Count >= required)
+                if (CountVotesFor(targetKey) >= required)
                 {
-                    ClearTravelVote();
+                    ClearTravelVotes();
                     ExecuteHostTravel(targetKey, transition);
                     return;
                 }
@@ -784,6 +938,10 @@ public sealed class SceneSyncController
         _bypassPartyGate = true;
         try
         {
+            // Close any open MoveScenePanel cleanly before transitioning
+            foreach (var mp in UnityEngine.Object.FindObjectsByType<MoveScenePanel>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+                if (mp != null) mp.ShowList(false);
+
             var loader = Singleton<GlobalSceneLoader>.hasInstance
                 ? Singleton<GlobalSceneLoader>.Instance.sceneLoader
                 : UnityEngine.Object.FindFirstObjectByType<SceneLoader>();
@@ -793,7 +951,7 @@ public sealed class SceneSyncController
                 var panel = UnityEngine.Object.FindFirstObjectByType<LobbyStartGamePanelUI>();
                 if (panel != null)
                 {
-                    Traverse.Create(panel).Method("StartGame").GetValue();
+                    Traverse.Create(panel).Method("StartGame", new object?[] { null }).GetValue();
                     return;
                 }
             }
@@ -833,6 +991,10 @@ public sealed class SceneSyncController
                     if (lobbyMgr != null) lobbyMgr.OnMoveScene_Dredge();
                     else loader.GoToDredge(transitionType);
                     break;
+                case "DR_Jungle":
+                    if (lobbyMgr != null) lobbyMgr.OnMoveScene_Jungle();
+                    else loader.ChangeSceneAsync(targetKey, transitionType);
+                    break;
                 default:
                     loader.ChangeSceneAsync(targetKey, transitionType);
                     break;
@@ -851,7 +1013,7 @@ public sealed class SceneSyncController
     private static string FormatLocationName(string key)
     {
         if (string.IsNullOrEmpty(key)) return "";
-        if (key == "DIVE") return UI.NativeCoopTheme.L("Синяя бездна", "Blue Hole");
+        if (key == "DIVE") return UI.NativeCoopTheme.L("Нырнуть", "Dive");
         if (key.StartsWith("BOSS:", StringComparison.Ordinal)) return UI.NativeCoopTheme.L("Арена босса", "Boss Arena");
         return key switch
         {
@@ -859,9 +1021,10 @@ public sealed class SceneSyncController
             "DR_SushiBar" => UI.NativeCoopTheme.L("Суши-бар", "Sushi Bar"),
             "DR_SushiBar_Branch" => UI.NativeCoopTheme.L("Филиал", "Branch"),
             "DR_Farm" => UI.NativeCoopTheme.L("Ферма", "Farm"),
-            "DR_FishFarm" => UI.NativeCoopTheme.L("Рыбная ферма", "Fish Farm"),
-            "DR_Village" => UI.NativeCoopTheme.L("Деревня морского народа", "Sea People Village"),
+            "DR_FishFarm" => UI.NativeCoopTheme.L("Рыб. ферма", "Fish Farm"),
+            "DR_Village" => UI.NativeCoopTheme.L("Деревня", "Village"),
             "DR_Dredge" => "Dredge",
+            "DR_Jungle" => UI.NativeCoopTheme.L("Джунгли", "Jungle"),
             _ => key.Replace("DR_", "")
         };
     }
@@ -888,9 +1051,8 @@ public sealed class SceneSyncController
                 return;
             }
             _applyingRemoteTransition = true;
-            ClearTravelVote();
+            ClearTravelVotes();
             Bootstrap.CoopRuntimeBehaviour.Instance?.CloseLobbyModal();
-            // Clean up any lingering dialogue or black fade from the previous scene so it NEVER corrupts the destination!
             try
             {
                 if (Singleton<DialogueManager>.hasInstance)
@@ -1047,27 +1209,9 @@ internal static class ScenarioCutsceneSceneMovePatch
     private static void Finalizer() => SceneSyncController.Instance?.ExitScenarioCutsceneTransition();
 }
 
-[HarmonyPatch]
-internal static class LobbyMoveSceneGatePatch
+[HarmonyPatch(typeof(MoveSceneElement), nameof(MoveSceneElement.OnClick))]
+internal static class MoveSceneElementClickGatePatch
 {
-    private static IEnumerable<System.Reflection.MethodBase> TargetMethods()
-    {
-        var t = typeof(LobbyManager);
-        string[] names =
-        {
-            nameof(LobbyManager.OnMoveScene_SushiBar),
-            nameof(LobbyManager.OnMoveScene_SushiBarBranch),
-            nameof(LobbyManager.OnMoveScene_Farm),
-            nameof(LobbyManager.OnMoveScene_FishFarm),
-            nameof(LobbyManager.OnMoveScene_Dredge)
-        };
-        foreach (var n in names)
-        {
-            var m = AccessTools.Method(t, n);
-            if (m != null) yield return m;
-        }
-    }
-
-    private static bool Prefix(System.Reflection.MethodBase __originalMethod) =>
-        SceneSyncController.Instance?.AllowLobbyMoveScene(__originalMethod.Name) ?? true;
+    private static bool Prefix(MoveSceneElement __instance) =>
+        SceneSyncController.Instance?.AllowMoveSceneElementClick(__instance) ?? true;
 }

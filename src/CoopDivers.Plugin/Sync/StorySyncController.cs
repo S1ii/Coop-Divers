@@ -13,11 +13,11 @@ using UnityEngine.UI;
 namespace CoopDivers.Plugin.Sync;
 
 /// <summary>
-/// Synchronizes DayManager phase progression, LOCKSTEP VOTE-TO-ADVANCE Dialogues &amp; Choices
-/// (intercepting real ChoiceDialoguePanel button clicks with deterministic single-decision consensus —
-/// zero softlocks even when players pick different options!), ScenarioManager cutscene/animation playback
-/// (StartScenarioInternal), scene-embedded TimelineController animations, MissionManager accepts,
-/// TutorialManager steps (with clean intermediate marker cleanup), and Stealth GameOver/Restart.
+/// Synchronizes DayManager phase progression, EXACT LOCKSTEP VOTE-TO-ADVANCE Dialogues &amp; Choices
+/// (typewriter fast-reveal stays local; advancing lines/sub-messages syncs exact (bundleId, lineIdx, msgIdx)
+/// so Host &amp; Client can NEVER drift by even 1 line; real ChoiceDialoguePanel clicks resolve to ONE
+/// deterministic decision with zero softlocks), ScenarioManager cutscenes, scene-embedded TimelineControllers,
+/// sub-branch-safe TutorialManager progression, MissionManager accepts, and Stealth GameOver/Restart.
 /// </summary>
 public sealed class StorySyncController
 {
@@ -33,7 +33,7 @@ public sealed class StorySyncController
     private readonly Dictionary<ushort, int> _dialogueChoiceVotes = new();
     private bool _wasDialoguePlaying;
 
-    // Real ChoiceDialoguePanel button interception (replaces broken dead ExcuteFirst/Second hooks!)
+    // Real ChoiceDialoguePanel button interception (works across mouse, keyboard, gamepad & 2-4+ choices)
     private ChoiceDialoguePanel? _activeChoicePanel;
     private readonly Dictionary<int, Button.ButtonClickedEvent> _choiceOriginalClicks = new();
 
@@ -65,7 +65,6 @@ public sealed class StorySyncController
         _dialogueSkipVotes.Remove(peer.Value);
         _dialogueChoiceVotes.Remove(peer.Value);
 
-        // If a peer left while a vote was waiting on them, re-evaluate immediately so nobody softlocks!
         if (_session != null && _session.Role == SessionRole.Host && _session.IsConnected)
         {
             int required = CountPeersInSameScene();
@@ -82,8 +81,7 @@ public sealed class StorySyncController
             }
             if (_dialogueAdvanceVotes.Count > 0 && _dialogueAdvanceVotes.Count >= required)
             {
-                _session.BroadcastAll(new DialogueSyncPacket { Action = 1 }, DeliveryChannel.ReliableOrdered);
-                ExecuteDialogueContinueLocal();
+                ExecuteHostAdvanceAndBroadcastState();
                 return;
             }
         }
@@ -126,18 +124,72 @@ public sealed class StorySyncController
         if (dm.IsPlaying) return true;
         try
         {
-            // Workaround for base-game bug in DialogueManager.ScenarioFinish(): it invokes m_OnNextFinish(index)
-            // (which starts the next dialogue and sets IsPlaying=true) and then immediately sets IsPlaying=false!
+            // Base-game ScenarioFinish() invokes m_OnNextFinish (starting next dialogue & setting IsPlaying=true),
+            // then immediately sets IsPlaying=false on the next line! m_CurrentBundle != null is the true state.
             return Traverse.Create(dm).Field("m_CurrentBundle").GetValue() != null;
         }
         catch { return false; }
     }
 
-    private static int GetCurrentDialogueIndex(DialogueManager? dm)
+    private static bool IsAnyChoicePanelActive(DialogueManager dm)
     {
-        if (dm == null) return -1;
-        try { return Traverse.Create(dm).Field("m_CurrentDialogueIndex").GetValue<int>(); }
-        catch { return -1; }
+        try
+        {
+            if (dm.choiceDialoguePanel != null && dm.choiceDialoguePanel.gameObject.activeSelf) return true;
+            if (dm.normalChoiceDialoguePanel != null && dm.normalChoiceDialoguePanel.gameObject.activeSelf) return true;
+            if (dm.imageChoiceDialoguePanel != null && dm.imageChoiceDialoguePanel.gameObject.activeSelf) return true;
+            if (dm.deliveryDialoguePanel != null && dm.deliveryDialoguePanel.gameObject.activeSelf) return true;
+            if (dm.requestMissionDialoguePanel != null && dm.requestMissionDialoguePanel.gameObject.activeSelf) return true;
+        }
+        catch { }
+        return false;
+    }
+
+    private static bool IsContinueDialogueNoOp(DialogueManager dm, out BaseDialogue? activePanel)
+    {
+        activePanel = null;
+        try
+        {
+            if (IsAnyChoicePanelActive(dm)) return true;
+            var tr = Traverse.Create(dm);
+            var bundle = tr.Field("m_CurrentBundle").GetValue<DialogueBundle>();
+            var list = tr.Field("m_CurrentDialogues").GetValue<List<DialogueInfo>>();
+            int idx = tr.Field("m_CurrentDialogueIndex").GetValue<int>();
+            if (bundle == null || list == null || idx < 0 || idx >= list.Count) return true;
+            if (bundle.branchMode && idx == list.Count - 1) return true;
+            if (dm.dialogueFadeImage != null && dm.dialogueFadeImage.alpha > 0f) return true;
+
+            activePanel = tr.Field("current").GetValue<BaseDialogue>();
+            if (activePanel == null)
+                activePanel = tr.Method("GetDialogue", list[idx].alignType).GetValue<BaseDialogue>();
+            if (activePanel == null || activePanel.IsForceStay) return true;
+            if (activePanel is DialoguePanel dp)
+            {
+                var dtr = Traverse.Create(dp);
+                if (dtr.Field("m_IsPlayTimeFlow").GetValue<bool>() || dtr.Field("m_IsHoldingText").GetValue<bool>())
+                    return true;
+            }
+            return false;
+        }
+        catch { return false; }
+    }
+
+    private static (string BundleId, int LineIdx, int MsgIdx, bool Active) CaptureDialogueState(DialogueManager? dm)
+    {
+        if (dm == null || !IsDialogueActuallyActive(dm))
+            return (string.Empty, -1, -1, false);
+        try
+        {
+            var tr = Traverse.Create(dm);
+            string bundleId = dm.CurrentBundleID ?? string.Empty;
+            int lineIdx = tr.Field("m_CurrentDialogueIndex").GetValue<int>();
+            int msgIdx = -1;
+            var cur = tr.Field("current").GetValue<BaseDialogue>();
+            if (cur is DialoguePanel dp)
+                msgIdx = Traverse.Create(dp).Field("m_MsgsIndex").GetValue<int>();
+            return (bundleId, lineIdx, msgIdx, true);
+        }
+        catch { return (string.Empty, -1, -1, false); }
     }
 
     public void Tick()
@@ -148,10 +200,6 @@ public sealed class StorySyncController
         if (!playing && _wasDialoguePlaying)
             ClearVotes();
         _wasDialoguePlaying = playing;
-
-        // NOTE: Do NOT clear _choiceOriginalClicks when !_activeChoicePanel.activeInHierarchy!
-        // DialogueManager.StartVisualNovel calls SetDialogueEntryList BEFORE the choice panel becomes visible
-        // (it activates only on the last dialogue line), so clearing on !activeInHierarchy would wipe the callbacks!
 
         ProcessPendingRemoteScenarios(now);
         ProcessPendingRemoteSceneTimelines(now);
@@ -177,7 +225,7 @@ public sealed class StorySyncController
                 if (sm.IsPlaying && string.Equals(cachedId, item.BundleId, StringComparison.Ordinal))
                     continue;
                 if (sm.IsPlaying)
-                    continue; // Don't clobber an unrelated active cutscene
+                    continue;
 
                 _recentlyStartedScenarios[item.BundleId] = now;
                 _applyingRemote = true;
@@ -334,6 +382,20 @@ public sealed class StorySyncController
             return true;
         }
 
+        if (!Singleton<DialogueManager>.hasInstance)
+            return true;
+        var dm = Singleton<DialogueManager>.Instance;
+
+        // CRITICAL #1: Never cast a bogus advance vote when ContinueDialogue() is a base-game NO-OP
+        // (e.g., while a ChoiceDialoguePanel is open or fading in on the last branch line)!
+        if (IsContinueDialogueNoOp(dm, out var activePanel))
+            return true;
+
+        // CRITICAL #2: Pressing [Space] while text is still typing ONLY reveals the current line locally!
+        // Never treat local typewriter fast-reveal as a co-op advance vote — that's what caused 1-line drift!
+        if (activePanel != null && activePanel.IsTexting)
+            return true;
+
         int required = CountPeersInSameScene();
         if (required <= 1) return true;
 
@@ -344,10 +406,8 @@ public sealed class StorySyncController
         {
             if (_dialogueAdvanceVotes.Count >= required)
             {
-                ClearVotes();
-                int nextTargetIdx = GetCurrentDialogueIndex(Singleton<DialogueManager>.hasInstance ? Singleton<DialogueManager>.Instance : null);
-                _session.BroadcastAll(new DialogueSyncPacket { Action = 1, BundleId = nextTargetIdx.ToString() }, DeliveryChannel.ReliableOrdered);
-                return true;
+                ExecuteHostAdvanceAndBroadcastState();
+                return false; // Already executed atomically inside ExecuteHostAdvanceAndBroadcastState!
             }
             _session.BroadcastAll(new DialogueChoicePacket { IsAdvanceVote = true, ChoiceIndex = myId }, DeliveryChannel.ReliableOrdered);
             RecomputeVoteBanner();
@@ -357,6 +417,38 @@ public sealed class StorySyncController
         _session.SendTo(PeerId.Host, new DialogueChoicePacket { IsAdvanceVote = true, ChoiceIndex = myId }, DeliveryChannel.ReliableOrdered);
         RecomputeVoteBanner();
         return false;
+    }
+
+    /// <summary>
+    /// Advances Host's dialogue by EXACTLY 1 real line/sub-message (first finishing any typewriter animation),
+    /// then broadcasts Host's resulting (bundleId, lineIdx, msgIdx, active) so Clients snap to the EXACT same line!
+    /// </summary>
+    private void ExecuteHostAdvanceAndBroadcastState()
+    {
+        ClearVotes();
+        if (_session == null || !Singleton<DialogueManager>.hasInstance) return;
+        var dm = Singleton<DialogueManager>.Instance;
+        if (!IsDialogueActuallyActive(dm)) return;
+
+        if (!dm.IsPlaying)
+            try { Traverse.Create(dm).Property("IsPlaying").SetValue(true); } catch { }
+
+        _applyingRemote = true;
+        try
+        {
+            if (!IsContinueDialogueNoOp(dm, out var panel) && panel != null)
+            {
+                if (panel.IsTexting)
+                    Traverse.Create(dm).Method("ContinueDialogue").GetValue();
+                Traverse.Create(dm).Method("ContinueDialogue").GetValue();
+            }
+        }
+        catch { }
+        finally { _applyingRemote = false; }
+
+        var st = CaptureDialogueState(dm);
+        string statePayload = $"{st.BundleId}|{st.LineIdx}|{st.MsgIdx}|{(st.Active ? 1 : 0)}";
+        _session.BroadcastAll(new DialogueSyncPacket { Action = 1, BundleId = statePayload }, DeliveryChannel.ReliableOrdered);
     }
 
     public bool AllowOrSyncDialogueSkip()
@@ -441,7 +533,6 @@ public sealed class StorySyncController
             return;
         }
 
-        // Tactile feedback so the player immediately sees their vote registered (and can switch before partner votes)
         try
         {
             SoundConfigManager.commonButtonClick?.PlaySound();
@@ -547,11 +638,15 @@ public sealed class StorySyncController
         _session.BroadcastAll(new MissionSyncPacket { MissionTid = missionId, State = 1 }, DeliveryChannel.ReliableOrdered);
     }
 
-    public void NotifyTutorialProceeded(TutorialStep step)
+    /// <summary>
+    /// Broadcasts ONLY when TutorialManager.CurrentStep actually transitioned to a strictly NEW step!
+    /// Never broadcasts sub-branch advances within the same step (prevents double-advancing and killing the Sushi Bar arrow!).
+    /// </summary>
+    public void NotifyTutorialStepAdvanced(TutorialStep newCurrentStep)
     {
         if (_applyingRemote || _session == null || !_session.IsConnected)
             return;
-        var pkt = new StoryEventPacket { Kind = 2, BundleId = step.ToString() };
+        var pkt = new StoryEventPacket { Kind = 2, BundleId = newCurrentStep.ToString() };
         if (_session.Role == SessionRole.Host)
             _session.BroadcastAll(pkt, DeliveryChannel.ReliableOrdered);
         else
@@ -590,30 +685,73 @@ public sealed class StorySyncController
             _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
     }
 
-    private void ExecuteDialogueContinueLocal(int hostPrevIndex = -1)
+    private void ExecuteClientDialogueAdvanceToHostState(string statePayload)
     {
         ClearVotes();
         if (!Singleton<DialogueManager>.hasInstance) return;
         var dm = Singleton<DialogueManager>.Instance;
         if (!IsDialogueActuallyActive(dm)) return;
 
-        // Ensure IsPlaying is restored if base game's ScenarioFinish() zeroed it while a bundle is still active
         if (!dm.IsPlaying)
             try { Traverse.Create(dm).Property("IsPlaying").SetValue(true); } catch { }
         if (dm.dialogueFadeImage != null && dm.dialogueFadeImage.alpha > 0f)
             try { dm.ForceHideFade(); } catch { }
 
+        string targetBundle = string.Empty;
+        int targetLine = -1;
+        int targetMsg = -1;
+        bool hostActive = true;
+        bool hasExactTarget = false;
+
+        if (!string.IsNullOrEmpty(statePayload))
+        {
+            var parts = statePayload.Split('|');
+            if (parts.Length >= 4
+                && int.TryParse(parts[1], out targetLine)
+                && int.TryParse(parts[2], out targetMsg))
+            {
+                targetBundle = parts[0];
+                hostActive = parts[3] == "1";
+                hasExactTarget = true;
+            }
+        }
+
         _applyingRemote = true;
         try
         {
-            int beforeIdx = GetCurrentDialogueIndex(dm);
-            Traverse.Create(dm).Method("ContinueDialogue").GetValue();
-
-            // If Client was still in typewriter animation on the same line while Host already advanced,
-            // press continue one more time so Client never falls behind by 1 line!
-            int afterIdx = GetCurrentDialogueIndex(dm);
-            if (IsDialogueActuallyActive(dm) && afterIdx == beforeIdx && hostPrevIndex >= 0 && beforeIdx <= hostPrevIndex)
+            if (!hasExactTarget)
             {
+                if (!IsContinueDialogueNoOp(dm, out var p) && p != null)
+                {
+                    if (p.IsTexting) Traverse.Create(dm).Method("ContinueDialogue").GetValue();
+                    Traverse.Create(dm).Method("ContinueDialogue").GetValue();
+                }
+                return;
+            }
+
+            // Advance Client cleanly step-by-step UNTIL Client is on the EXACT same (bundle, lineIdx, msgIdx) as Host!
+            for (int step = 0; step < 8; step++)
+            {
+                var cur = CaptureDialogueState(dm);
+                if (!cur.Active) break;
+
+                if (hostActive)
+                {
+                    // Stop if we already reached or passed Host's exact line/sub-message (or switched to the target bundle)
+                    if (!string.IsNullOrEmpty(targetBundle) && cur.BundleId == targetBundle)
+                    {
+                        if (cur.LineIdx > targetLine) break;
+                        if (cur.LineIdx == targetLine && (targetMsg < 0 || cur.MsgIdx >= targetMsg)) break;
+                    }
+                    else if (!string.IsNullOrEmpty(targetBundle) && step > 0 && cur.BundleId == targetBundle)
+                    {
+                        break;
+                    }
+                }
+
+                if (IsContinueDialogueNoOp(dm, out var activePanel)) break;
+                if (activePanel != null && activePanel.IsTexting)
+                    Traverse.Create(dm).Method("ContinueDialogue").GetValue();
                 Traverse.Create(dm).Method("ContinueDialogue").GetValue();
             }
         }
@@ -661,7 +799,6 @@ public sealed class StorySyncController
                 Traverse.Create(Singleton<DialogueManager>.Instance).Method("ScenarioFinish", choiceIndex).GetValue();
             }
 
-            // Fix base-game bug: ScenarioFinish() sets IsPlaying = false AFTER starting the branch dialogue!
             if (Singleton<DialogueManager>.hasInstance)
             {
                 var dm = Singleton<DialogueManager>.Instance;
@@ -688,8 +825,7 @@ public sealed class StorySyncController
                 break;
 
             case DialogueSyncPacket dlg when _session.Role == SessionRole.Client:
-                int hostIdx = int.TryParse(dlg.BundleId, out var parsedIdx) ? parsedIdx : -1;
-                if (dlg.Action == 1) ExecuteDialogueContinueLocal(hostIdx);
+                if (dlg.Action == 1) ExecuteClientDialogueAdvanceToHostState(dlg.BundleId);
                 else if (dlg.Action == 3) ExecuteDialogueSkipLocal();
                 break;
 
@@ -704,7 +840,7 @@ public sealed class StorySyncController
 
             case StoryEventPacket ev:
                 if (ev.Kind == 2 && SingletonNoMono<TutorialManager>.hasInstance
-                    && Enum.TryParse<TutorialStep>(ev.BundleId, out var tStep))
+                    && Enum.TryParse<TutorialStep>(ev.BundleId, out var targetStep))
                 {
                     if (_session.Role == SessionRole.Host)
                         _session.BroadcastExcept(from, ev, DeliveryChannel.ReliableOrdered);
@@ -712,8 +848,9 @@ public sealed class StorySyncController
                     _applyingRemote = true;
                     try
                     {
+                        // Strictly `< targetStep` (NEVER `<=`!) so sub-branches inside targetStep (like the Sushi Bar arrow!) are NEVER double-fired!
                         int safety = 0;
-                        while (tm.CurrentStep <= tStep && !tm.TutorialAllDone && safety++ < 8)
+                        while (tm.CurrentStep < targetStep && !tm.TutorialAllDone && safety++ < 8)
                         {
                             var before = tm.CurrentStep;
                             tm.ProceedTutorial(before);
@@ -813,9 +950,7 @@ public sealed class StorySyncController
                 {
                     if (_dialogueAdvanceVotes.Count >= required)
                     {
-                        int hostIdx = GetCurrentDialogueIndex(Singleton<DialogueManager>.hasInstance ? Singleton<DialogueManager>.Instance : null);
-                        _session.BroadcastAll(new DialogueSyncPacket { Action = 1, BundleId = hostIdx.ToString() }, DeliveryChannel.ReliableOrdered);
-                        ExecuteDialogueContinueLocal();
+                        ExecuteHostAdvanceAndBroadcastState();
                         return;
                     }
                     _session.BroadcastExcept(from, pkt, DeliveryChannel.ReliableOrdered);
@@ -895,8 +1030,16 @@ internal static class MissionAcceptSyncPatch
 [HarmonyPatch(typeof(TutorialManager), nameof(TutorialManager.ProceedTutorial))]
 internal static class TutorialProceedSyncPatch
 {
-    private static void Postfix(TutorialStep step) =>
-        StorySyncController.Instance?.NotifyTutorialProceeded(step);
+    private static void Prefix(TutorialManager __instance, out TutorialStep __state) =>
+        __state = __instance != null ? __instance.CurrentStep : default;
+
+    private static void Postfix(TutorialManager __instance, TutorialStep __state)
+    {
+        // Only broadcast if TutorialManager ACTUALLY moved to a strictly newer TutorialStep!
+        // Sub-branches of the same step (e.g., showing the pink Sushi Bar arrow inside Introduce_Bancho) stay untouched!
+        if (__instance != null && __instance.CurrentStep > __state)
+            StorySyncController.Instance?.NotifyTutorialStepAdvanced(__instance.CurrentStep);
+    }
 }
 
 [HarmonyPatch(typeof(ChoiceDialoguePanel), nameof(ChoiceDialoguePanel.SetDialogueEntryList))]
