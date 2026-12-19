@@ -111,7 +111,7 @@ public sealed class StorySyncController
     {
         try
         {
-            if (Singleton<DialogueManager>.hasInstance && Singleton<DialogueManager>.Instance.IsPlaying)
+            if (Singleton<DialogueManager>.hasInstance && IsDialogueActuallyActive(Singleton<DialogueManager>.Instance))
                 return true;
             if (Singleton<ScenarioManager>.hasInstance && Singleton<ScenarioManager>.Instance.IsPlaying)
                 return true;
@@ -120,11 +120,31 @@ public sealed class StorySyncController
         return false;
     }
 
+    private static bool IsDialogueActuallyActive(DialogueManager? dm)
+    {
+        if (dm == null) return false;
+        if (dm.IsPlaying) return true;
+        try
+        {
+            // Workaround for base-game bug in DialogueManager.ScenarioFinish(): it invokes m_OnNextFinish(index)
+            // (which starts the next dialogue and sets IsPlaying=true) and then immediately sets IsPlaying=false!
+            return Traverse.Create(dm).Field("m_CurrentBundle").GetValue() != null;
+        }
+        catch { return false; }
+    }
+
+    private static int GetCurrentDialogueIndex(DialogueManager? dm)
+    {
+        if (dm == null) return -1;
+        try { return Traverse.Create(dm).Field("m_CurrentDialogueIndex").GetValue<int>(); }
+        catch { return -1; }
+    }
+
     public void Tick()
     {
         double now = Time.unscaledTimeAsDouble;
 
-        bool playing = Singleton<DialogueManager>.hasInstance && Singleton<DialogueManager>.Instance.IsPlaying;
+        bool playing = Singleton<DialogueManager>.hasInstance && IsDialogueActuallyActive(Singleton<DialogueManager>.Instance);
         if (!playing && _wasDialoguePlaying)
             ClearVotes();
         _wasDialoguePlaying = playing;
@@ -325,7 +345,8 @@ public sealed class StorySyncController
             if (_dialogueAdvanceVotes.Count >= required)
             {
                 ClearVotes();
-                _session.BroadcastAll(new DialogueSyncPacket { Action = 1 }, DeliveryChannel.ReliableOrdered);
+                int nextTargetIdx = GetCurrentDialogueIndex(Singleton<DialogueManager>.hasInstance ? Singleton<DialogueManager>.Instance : null);
+                _session.BroadcastAll(new DialogueSyncPacket { Action = 1, BundleId = nextTargetIdx.ToString() }, DeliveryChannel.ReliableOrdered);
                 return true;
             }
             _session.BroadcastAll(new DialogueChoicePacket { IsAdvanceVote = true, ChoiceIndex = myId }, DeliveryChannel.ReliableOrdered);
@@ -569,14 +590,33 @@ public sealed class StorySyncController
             _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
     }
 
-    private void ExecuteDialogueContinueLocal()
+    private void ExecuteDialogueContinueLocal(int hostPrevIndex = -1)
     {
         ClearVotes();
         if (!Singleton<DialogueManager>.hasInstance) return;
         var dm = Singleton<DialogueManager>.Instance;
-        if (dm == null || !dm.IsPlaying) return;
+        if (!IsDialogueActuallyActive(dm)) return;
+
+        // Ensure IsPlaying is restored if base game's ScenarioFinish() zeroed it while a bundle is still active
+        if (!dm.IsPlaying)
+            try { Traverse.Create(dm).Property("IsPlaying").SetValue(true); } catch { }
+        if (dm.dialogueFadeImage != null && dm.dialogueFadeImage.alpha > 0f)
+            try { dm.ForceHideFade(); } catch { }
+
         _applyingRemote = true;
-        try { Traverse.Create(dm).Method("ContinueDialogue").GetValue(); }
+        try
+        {
+            int beforeIdx = GetCurrentDialogueIndex(dm);
+            Traverse.Create(dm).Method("ContinueDialogue").GetValue();
+
+            // If Client was still in typewriter animation on the same line while Host already advanced,
+            // press continue one more time so Client never falls behind by 1 line!
+            int afterIdx = GetCurrentDialogueIndex(dm);
+            if (IsDialogueActuallyActive(dm) && afterIdx == beforeIdx && hostPrevIndex >= 0 && beforeIdx <= hostPrevIndex)
+            {
+                Traverse.Create(dm).Method("ContinueDialogue").GetValue();
+            }
+        }
         catch { }
         finally { _applyingRemote = false; }
     }
@@ -586,7 +626,7 @@ public sealed class StorySyncController
         ClearVotes();
         if (!Singleton<DialogueManager>.hasInstance) return;
         var dm = Singleton<DialogueManager>.Instance;
-        if (dm == null || !dm.IsPlaying) return;
+        if (!IsDialogueActuallyActive(dm)) return;
         _applyingRemote = true;
         try { dm.OnSkip(); }
         catch { }
@@ -618,8 +658,15 @@ public sealed class StorySyncController
             }
             else if (Singleton<DialogueManager>.hasInstance)
             {
-                // Guaranteed fallback so a choice panel can NEVER stall even if callbacks were rebuilt!
                 Traverse.Create(Singleton<DialogueManager>.Instance).Method("ScenarioFinish", choiceIndex).GetValue();
+            }
+
+            // Fix base-game bug: ScenarioFinish() sets IsPlaying = false AFTER starting the branch dialogue!
+            if (Singleton<DialogueManager>.hasInstance)
+            {
+                var dm = Singleton<DialogueManager>.Instance;
+                if (dm != null && !dm.IsPlaying && Traverse.Create(dm).Field("m_CurrentBundle").GetValue() != null)
+                    try { Traverse.Create(dm).Property("IsPlaying").SetValue(true); } catch { }
             }
         }
         catch (Exception ex) { _log.LogWarning($"[StorySync] Choice execute failed: {ex.Message}"); }
@@ -641,7 +688,8 @@ public sealed class StorySyncController
                 break;
 
             case DialogueSyncPacket dlg when _session.Role == SessionRole.Client:
-                if (dlg.Action == 1) ExecuteDialogueContinueLocal();
+                int hostIdx = int.TryParse(dlg.BundleId, out var parsedIdx) ? parsedIdx : -1;
+                if (dlg.Action == 1) ExecuteDialogueContinueLocal(hostIdx);
                 else if (dlg.Action == 3) ExecuteDialogueSkipLocal();
                 break;
 
@@ -765,7 +813,8 @@ public sealed class StorySyncController
                 {
                     if (_dialogueAdvanceVotes.Count >= required)
                     {
-                        _session.BroadcastAll(new DialogueSyncPacket { Action = 1 }, DeliveryChannel.ReliableOrdered);
+                        int hostIdx = GetCurrentDialogueIndex(Singleton<DialogueManager>.hasInstance ? Singleton<DialogueManager>.Instance : null);
+                        _session.BroadcastAll(new DialogueSyncPacket { Action = 1, BundleId = hostIdx.ToString() }, DeliveryChannel.ReliableOrdered);
                         ExecuteDialogueContinueLocal();
                         return;
                     }

@@ -30,6 +30,10 @@ public sealed class SceneSyncController
     private bool _applyingRemoteTransition;
     private bool _applyingClientRoadmap;
     private bool _bypassPartyGate;
+    private string _approvedHostSceneTarget = string.Empty;
+    private double _approvedHostSceneUntil;
+    private int _inScenarioCutsceneTransition;
+    private double _blackFadeStuckSince;
     private readonly HashSet<int> _hostRequestedAdditiveLayers = new();
 
     // Unified party travel vote state (covers Dive, Boat Return, Sushi Bar, Farm, Fish Farm, Village, Boss Arena, etc.)
@@ -221,8 +225,53 @@ public sealed class SceneSyncController
             ReportActiveAdditiveLayers();
             if (_session.Role == SessionRole.Host && Singleton<InGameManager>.hasInstance)
                 EnsureHostLoadsRemoteDepthLayers();
+            RecoverStuckBlackFade(now);
         }
     }
+
+    /// <summary>
+    /// Safety recovery: if DialogueManager.dialogueFadeImage remains solid black (>0.9 alpha) for >3.5s
+    /// after a scene has already finished loading and no Timeline cutscene is running, fade it back out
+    /// so neither Host nor Client can EVER be left staring at a stuck black screen!
+    /// </summary>
+    private void RecoverStuckBlackFade(double now)
+    {
+        try
+        {
+            var loader = Singleton<GlobalSceneLoader>.hasInstance ? Singleton<GlobalSceneLoader>.Instance.sceneLoader : null;
+            if (loader != null && loader.IsChangingScene)
+            {
+                _blackFadeStuckSince = 0;
+                return;
+            }
+            if (TimelineManager.Instance != null && TimelineManager.Instance.currentTimeline != null)
+            {
+                _blackFadeStuckSince = 0;
+                return;
+            }
+            if (!Singleton<DialogueManager>.hasInstance) return;
+            var dm = Singleton<DialogueManager>.Instance;
+            if (dm != null && dm.dialogueFadeImage != null && dm.dialogueFadeImage.alpha > 0.85f)
+            {
+                if (_blackFadeStuckSince <= 0)
+                    _blackFadeStuckSince = now;
+                else if (now - _blackFadeStuckSince >= 3.5)
+                {
+                    _blackFadeStuckSince = 0;
+                    dm.HideFade(0.5f);
+                    _log.LogInfo("[SceneSync] Cleared stuck DialogueManager black fade overlay.");
+                }
+            }
+            else
+            {
+                _blackFadeStuckSince = 0;
+            }
+        }
+        catch { }
+    }
+
+    public void EnterScenarioCutsceneTransition() => _inScenarioCutsceneTransition++;
+    public void ExitScenarioCutsceneTransition() => _inScenarioCutsceneTransition = Math.Max(0, _inScenarioCutsceneTransition - 1);
 
     private void CancelPendingTravel(bool localInitiated)
     {
@@ -385,14 +434,22 @@ public sealed class SceneSyncController
         if (string.IsNullOrEmpty(sceneName) || sceneName == SceneLoader.k_SceneName_EmptyScene)
             return true;
 
-        // Title -> Campaign entry, LobbyEntry, Title return, E2E silent runs, or already-approved party travel bypass the gate!
+        // Title -> Campaign entry, LobbyEntry, Title return, E2E silent runs, or true scripted ScenarioManager cutscene transitions bypass the manual travel gate!
+        // Manual player clicks (GoToSushiBar, GoToFarm, GoToFishFarm, GoToLobby, Village doors, etc.) ALWAYS require BOTH players!
         bool isSystemOrTitle = ActiveSceneName.IndexOf("Title", StringComparison.OrdinalIgnoreCase) >= 0
             || sceneName == "DR_Lobby_Entry"
             || sceneName == "DR_Title"
             || sceneName == ActiveSceneName;
-        bool isScriptedScenarioMove = Singleton<ScenarioManager>.hasInstance && Singleton<ScenarioManager>.Instance.IsPlaying;
+        bool isScriptedScenarioMove = _inScenarioCutsceneTransition > 0;
 
-        if (_bypassPartyGate || Bootstrap.SilentBackgroundMode.IsActive || _session.Peers.Count <= 1 || isSystemOrTitle || isScriptedScenarioMove)
+        bool isApprovedHostMove = _session.Role == SessionRole.Host
+            && !string.IsNullOrEmpty(_approvedHostSceneTarget)
+            && string.Equals(_approvedHostSceneTarget, sceneName, StringComparison.Ordinal)
+            && Time.unscaledTimeAsDouble < _approvedHostSceneUntil;
+        if (isApprovedHostMove)
+            _approvedHostSceneTarget = string.Empty;
+
+        if (_bypassPartyGate || isApprovedHostMove || Bootstrap.SilentBackgroundMode.IsActive || _session.Peers.Count <= 1 || isSystemOrTitle || isScriptedScenarioMove)
         {
             if (_session.Role == SessionRole.Host)
                 OnHostInitiatedSceneChange(sceneName, transitionType);
@@ -548,6 +605,36 @@ public sealed class SceneSyncController
         finally { _applyingRemoteTransition = false; }
     }
 
+    public bool AllowLobbyMoveScene(string methodName)
+    {
+        if (_bypassPartyGate || _applyingRemoteTransition || Bootstrap.SilentBackgroundMode.IsActive
+            || _session == null || !_session.IsConnected || _session.Peers.Count <= 1)
+            return true;
+
+        string targetKey = methodName switch
+        {
+            nameof(LobbyManager.OnMoveScene_SushiBar) => "DR_SushiBar",
+            nameof(LobbyManager.OnMoveScene_SushiBarBranch) => "DR_SushiBar_Branch",
+            nameof(LobbyManager.OnMoveScene_Farm) => "DR_Farm",
+            nameof(LobbyManager.OnMoveScene_FishFarm) => "DR_FishFarm",
+            nameof(LobbyManager.OnMoveScene_Dredge) => "DR_Dredge",
+            _ => string.Empty
+        };
+        if (string.IsNullOrEmpty(targetKey))
+            return true;
+
+        if (RequestOrConfirmTravel(targetKey, SceneTransitionType.GameTip))
+        {
+            if (_session.Role == SessionRole.Host)
+            {
+                _approvedHostSceneTarget = targetKey;
+                _approvedHostSceneUntil = Time.unscaledTimeAsDouble + 10.0;
+            }
+            return true;
+        }
+        return false;
+    }
+
     public bool AllowDiveStart(LobbyStartGamePanelUI? panel)
     {
         if (_bypassPartyGate || _applyingRemoteTransition || Bootstrap.SilentBackgroundMode.IsActive
@@ -692,6 +779,8 @@ public sealed class SceneSyncController
     private void ExecuteHostTravel(string targetKey, SceneTransitionType transitionType)
     {
         if (_session == null || _session.Role != SessionRole.Host) return;
+        _approvedHostSceneTarget = targetKey;
+        _approvedHostSceneUntil = Time.unscaledTimeAsDouble + 10.0;
         _bypassPartyGate = true;
         try
         {
@@ -721,22 +810,28 @@ public sealed class SceneSyncController
             }
 
             if (loader == null) return;
+            var lobbyMgr = UnityEngine.Object.FindFirstObjectByType<LobbyManager>();
             switch (targetKey)
             {
                 case "DR_SushiBar":
-                    loader.GoToSushiBar(transitionType);
+                    if (lobbyMgr != null) lobbyMgr.OnMoveScene_SushiBar();
+                    else loader.GoToSushiBar(transitionType);
                     break;
                 case "DR_SushiBar_Branch":
-                    loader.GoToSushiBarBranch(transitionType);
+                    if (lobbyMgr != null) lobbyMgr.OnMoveScene_SushiBarBranch();
+                    else loader.GoToSushiBarBranch(transitionType);
                     break;
                 case "DR_Farm":
-                    loader.GoToFarm(transitionType);
+                    if (lobbyMgr != null) lobbyMgr.OnMoveScene_Farm();
+                    else loader.GoToFarm(transitionType);
                     break;
                 case "DR_FishFarm":
-                    loader.GoToFishFarm(transitionType);
+                    if (lobbyMgr != null) lobbyMgr.OnMoveScene_FishFarm();
+                    else loader.GoToFishFarm(transitionType);
                     break;
                 case "DR_Dredge":
-                    loader.GoToDredge(transitionType);
+                    if (lobbyMgr != null) lobbyMgr.OnMoveScene_Dredge();
+                    else loader.GoToDredge(transitionType);
                     break;
                 default:
                     loader.ChangeSceneAsync(targetKey, transitionType);
@@ -795,6 +890,20 @@ public sealed class SceneSyncController
             _applyingRemoteTransition = true;
             ClearTravelVote();
             Bootstrap.CoopRuntimeBehaviour.Instance?.CloseLobbyModal();
+            // Clean up any lingering dialogue or black fade from the previous scene so it NEVER corrupts the destination!
+            try
+            {
+                if (Singleton<DialogueManager>.hasInstance)
+                {
+                    var dm = Singleton<DialogueManager>.Instance;
+                    if (dm != null)
+                    {
+                        dm.ForceFinishDialogue(showHUD: true);
+                        dm.ForceHideFade();
+                    }
+                }
+            }
+            catch { }
             UnityEngine.Random.InitState(tr.RandomSeed);
 
             bool comingFromTitle = ActiveSceneName.IndexOf("Title", StringComparison.OrdinalIgnoreCase) >= 0;
@@ -929,4 +1038,36 @@ internal static class SceneLoaderGoToBossPatch
 {
     private static bool Prefix(EnumBossFishType bossType, SceneTransitionType transtionType) =>
         SceneSyncController.Instance?.AllowOrSyncBossSceneEntry(bossType, transtionType) ?? true;
+}
+
+[HarmonyPatch(typeof(ScenarioManager), "SceneTransitionCutsceneSequence")]
+internal static class ScenarioCutsceneSceneMovePatch
+{
+    private static void Prefix() => SceneSyncController.Instance?.EnterScenarioCutsceneTransition();
+    private static void Finalizer() => SceneSyncController.Instance?.ExitScenarioCutsceneTransition();
+}
+
+[HarmonyPatch]
+internal static class LobbyMoveSceneGatePatch
+{
+    private static IEnumerable<System.Reflection.MethodBase> TargetMethods()
+    {
+        var t = typeof(LobbyManager);
+        string[] names =
+        {
+            nameof(LobbyManager.OnMoveScene_SushiBar),
+            nameof(LobbyManager.OnMoveScene_SushiBarBranch),
+            nameof(LobbyManager.OnMoveScene_Farm),
+            nameof(LobbyManager.OnMoveScene_FishFarm),
+            nameof(LobbyManager.OnMoveScene_Dredge)
+        };
+        foreach (var n in names)
+        {
+            var m = AccessTools.Method(t, n);
+            if (m != null) yield return m;
+        }
+    }
+
+    private static bool Prefix(System.Reflection.MethodBase __originalMethod) =>
+        SceneSyncController.Instance?.AllowLobbyMoveScene(__originalMethod.Name) ?? true;
 }

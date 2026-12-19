@@ -35,7 +35,9 @@ public sealed class Plugin : BaseUnityPlugin
             typeof(SceneLoaderGoToLevelPatch),
             typeof(LobbyDiveStartGuardPatch),
             typeof(InGameGoToLobbySyncPatch),
-            typeof(SceneLoaderGoToBossPatch));
+            typeof(SceneLoaderGoToBossPatch),
+            typeof(ScenarioCutsceneSceneMovePatch),
+            typeof(LobbyMoveSceneGatePatch));
         _patchRegistry.ApplyModule("Diver",
             typeof(GunWeaponFireSyncPatch),
             typeof(HarpoonHookSyncPatch),
