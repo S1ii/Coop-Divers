@@ -27,10 +27,42 @@ public sealed class SceneSyncController
     private double _lastLayerReportTime;
     private bool _applyingRemoteTransition;
     private bool _applyingClientRoadmap;
+    private bool _bypassPartyGate;
+    private readonly HashSet<ushort> _diveReadyPeers = new();
+    private readonly HashSet<ushort> _extractReadyPeers = new();
+    private string _tempGateHint = string.Empty;
+    private double _tempGateHintUntil;
 
     public SceneRoadmapLedger Roadmap { get; } = new();
     public string ActiveSceneName => SceneManager.GetActiveScene().name ?? string.Empty;
     public bool IsApplyingRemoteTransition => _applyingRemoteTransition;
+    public string ActivePartyGateBanner
+    {
+        get
+        {
+            if (Time.unscaledTimeAsDouble < _tempGateHintUntil && !string.IsNullOrEmpty(_tempGateHint))
+                return _tempGateHint;
+            if (_session == null || !_session.IsConnected || _session.Peers.Count <= 1)
+                return string.Empty;
+            if (_diveReadyPeers.Count > 0)
+            {
+                int need = CountPeersOnBoat();
+                bool iReady = _diveReadyPeers.Contains(_session.LocalPeerId.Value);
+                return iReady
+                    ? UI.NativeCoopTheme.L($"Ожидание погружения напарника... ({_diveReadyPeers.Count}/{need})", $"Waiting for teammate to dive... ({_diveReadyPeers.Count}/{need})")
+                    : UI.NativeCoopTheme.L($"Напарник готов нырнуть! Нажмите «НЫРНУТЬ» ({_diveReadyPeers.Count}/{need})", $"Teammate ready to dive! Press DIVE ({_diveReadyPeers.Count}/{need})");
+            }
+            if (_extractReadyPeers.Count > 0)
+            {
+                int need = CountAliveDiversInDive();
+                bool iReady = _extractReadyPeers.Contains(_session.LocalPeerId.Value);
+                return iReady
+                    ? UI.NativeCoopTheme.L($"Ожидание возврата напарника на лодку... ({_extractReadyPeers.Count}/{need})", $"Waiting for teammate to return to Boat... ({_extractReadyPeers.Count}/{need})")
+                    : UI.NativeCoopTheme.L($"Напарник возвращается на лодку — всплывайте! ({_extractReadyPeers.Count}/{need})", $"Teammate returning to Boat — surface/extract! ({_extractReadyPeers.Count}/{need})");
+            }
+            return string.Empty;
+        }
+    }
 
     public SceneSyncController(ManualLogSource log)
     {
@@ -42,10 +74,48 @@ public sealed class SceneSyncController
     {
         _session = session;
         _lastReportedScene = string.Empty;
+        _diveReadyPeers.Clear();
+        _extractReadyPeers.Clear();
         Roadmap.Clear();
     }
 
-    public void OnPeerLeft(PeerId peer) => Roadmap.RemovePeer(peer);
+    public void OnPeerLeft(PeerId peer)
+    {
+        Roadmap.RemovePeer(peer);
+        _diveReadyPeers.Remove(peer.Value);
+        _extractReadyPeers.Remove(peer.Value);
+    }
+
+    private void ShowTempGateHint(string msg, double seconds = 3.5)
+    {
+        _tempGateHint = msg;
+        _tempGateHintUntil = Time.unscaledTimeAsDouble + seconds;
+    }
+
+    private int CountPeersOnBoat()
+    {
+        if (_session == null) return 1;
+        int n = 0;
+        foreach (var p in _session.Peers.Values)
+            if (string.IsNullOrEmpty(p.CurrentScene) || p.CurrentScene.StartsWith("DR_Lobby", StringComparison.OrdinalIgnoreCase))
+                n++;
+        return Math.Max(1, n);
+    }
+
+    private int CountAliveDiversInDive()
+    {
+        if (_session == null) return 1;
+        int n = 0;
+        var diverLedger = DiverSyncController.Instance?.Ledger;
+        foreach (var p in _session.Peers.Values)
+        {
+            bool inDive = !string.IsNullOrEmpty(p.CurrentScene) && !p.CurrentScene.StartsWith("DR_", StringComparison.OrdinalIgnoreCase);
+            if (!inDive) continue;
+            if (diverLedger != null && diverLedger.Divers.TryGetValue(p.PeerId, out var st) && st.IsDead) continue;
+            n++;
+        }
+        return Math.Max(1, n);
+    }
 
     public void Tick(double now)
     {
@@ -55,9 +125,13 @@ public sealed class SceneSyncController
         if (!string.IsNullOrEmpty(current) && current != _lastReportedScene)
         {
             _lastReportedScene = current;
-            // Clear stale fish/world object caches from the previous scene/dive!
+            _diveReadyPeers.Clear();
+            _extractReadyPeers.Clear();
+            _hostRequestedAdditiveLayers.Clear();
+            // Clear stale fish/world/dialogue vote caches from the previous scene/dive!
             FishSyncController.Instance?.ResetScene();
             WorldSyncController.Instance?.OnSceneReset();
+            StorySyncController.Instance?.OnSceneReset();
             if (_session.Role == SessionRole.Host)
             {
                 _session.SetPeerScene(PeerId.Host, current);
@@ -77,7 +151,37 @@ public sealed class SceneSyncController
         {
             _lastLayerReportTime = now;
             ReportActiveAdditiveLayers();
+            if (_session.Role == SessionRole.Host && Singleton<InGameManager>.hasInstance)
+                EnsureHostLoadsRemoteDepthLayers();
         }
+    }
+
+    private readonly HashSet<int> _hostRequestedAdditiveLayers = new();
+
+    private void EnsureHostLoadsRemoteDepthLayers()
+    {
+        try
+        {
+            if (!SingletonNoMono<SceneContext>.hasInstance || DiverSyncController.Instance == null) return;
+            var ctx = SingletonNoMono<SceneContext>.Instance;
+            var loader = Singleton<GlobalSceneLoader>.hasInstance ? Singleton<GlobalSceneLoader>.Instance.sceneLoader : null;
+            if (loader == null) return;
+
+            foreach (var kv in DiverSyncController.Instance.Ledger.Divers)
+            {
+                if (kv.Key == PeerId.Host || kv.Value.IsDead) continue;
+                var candidates = ctx.GetSceneDataCandidateListByPlayerPos(Mathf.RoundToInt(kv.Value.Y));
+                if (candidates == null) continue;
+                foreach (var layer in candidates)
+                {
+                    if (layer != null && !layer.IsSceneLoaded && layer.SceneID > 0 && _hostRequestedAdditiveLayers.Add(layer.SceneID))
+                    {
+                        loader.StartCoroutine(loader.coLoadAdditiveScene(layer.SceneID));
+                    }
+                }
+            }
+        }
+        catch { }
     }
 
     private void ReportActiveAdditiveLayers()
@@ -192,6 +296,12 @@ public sealed class SceneSyncController
         if (string.IsNullOrEmpty(sceneName) || sceneName == SceneLoader.k_SceneName_EmptyScene)
             return;
 
+        // Never broadcast a scene transition to Clients if Host's SceneLoader is still busy transitioning
+        // and will silently drop the call (`if (... && !IsChangingScene)` in SceneLoader)!
+        var activeLoader = Singleton<GlobalSceneLoader>.hasInstance ? Singleton<GlobalSceneLoader>.Instance.sceneLoader : null;
+        if (activeLoader != null && activeLoader.IsChangingScene)
+            return;
+
         if (_session.Settings.AllowSplitHubs && IsPeacefulHubScene(sceneName))
             return;
 
@@ -241,6 +351,7 @@ public sealed class SceneSyncController
         {
             case SceneLoadedPacket loaded when _session.Role == SessionRole.Host:
                 _session.SetPeerScene(from, loaded.SceneName);
+                _session.BroadcastLobbyState();
                 break;
 
             case AdditiveLayersPacket layers when _session.Role == SessionRole.Host:
@@ -314,24 +425,133 @@ public sealed class SceneSyncController
         finally { _applyingRemoteTransition = false; }
     }
 
-    public bool AllowDiveStart()
+    public bool AllowDiveStart(LobbyStartGamePanelUI? panel)
     {
-        if (_applyingRemoteTransition || _session == null || !_session.IsConnected)
-            return true;
-        if (_session.Role == SessionRole.Host)
+        if (_bypassPartyGate || _applyingRemoteTransition || Bootstrap.SilentBackgroundMode.IsActive
+            || _session == null || !_session.IsConnected || _session.Peers.Count <= 1)
             return true;
 
-        // Clients mark themselves Ready and notify the Host instead of launching a desynced solo dive
-        _session.SetLocalReady(true);
-        _session.SendChat("Ready to dive! Waiting for Host to start the dive.");
+        if (StorySyncController.Instance != null && StorySyncController.Instance.IsAnyDialogueOrScenarioActive())
+        {
+            ShowTempGateHint(UI.NativeCoopTheme.L("Дождитесь окончания диалога!", "Finish dialogue before diving!"));
+            return false;
+        }
+
+        int required = CountPeersOnBoat();
+        if (required <= 1) return true;
+
+        ushort myId = _session.LocalPeerId.Value;
+        _diveReadyPeers.Add(myId);
+
+        if (_session.Role == SessionRole.Host)
+        {
+            if (_diveReadyPeers.Count >= required)
+            {
+                _diveReadyPeers.Clear();
+                return true;
+            }
+            _session.BroadcastAll(new StoryEventPacket { Kind = 5, BundleId = $"DIVE:{myId}" }, DeliveryChannel.ReliableOrdered);
+            return false;
+        }
+
+        // Client confirms ready to dive -> Host launches both together once everyone is ready!
+        _session.SendTo(PeerId.Host, new StoryEventPacket { Kind = 5, BundleId = $"DIVE:{myId}" }, DeliveryChannel.ReliableOrdered);
         return false;
     }
 
-    public void OnHostReturnToLobby()
+    public bool AllowOrSyncReturnToLobby(bool isPlayerDead)
     {
-        if (_applyingRemoteTransition || _session == null || !_session.IsConnected || _session.Role != SessionRole.Host)
-            return;
-        OnHostInitiatedSceneChange(SceneLoader.k_SceneName_LobbyMain, SceneTransitionType.FadeOutIn);
+        if (_bypassPartyGate || _applyingRemoteTransition || Bootstrap.SilentBackgroundMode.IsActive
+            || _session == null || !_session.IsConnected || _session.Peers.Count <= 1)
+        {
+            if (_session != null && _session.Role == SessionRole.Host && _session.IsConnected && !_applyingRemoteTransition)
+                OnHostInitiatedSceneChange(SceneLoader.k_SceneName_LobbyMain, SceneTransitionType.FadeOutIn);
+            return true;
+        }
+
+        if (StorySyncController.Instance != null && StorySyncController.Instance.IsAnyDialogueOrScenarioActive())
+        {
+            ShowTempGateHint(UI.NativeCoopTheme.L("Нельзя вернуться на лодку во время диалога!", "Cannot return to Boat during dialogue!"));
+            return false;
+        }
+
+        int required = CountAliveDiversInDive();
+        ushort myId = _session.LocalPeerId.Value;
+        _extractReadyPeers.Add(myId);
+
+        if (_session.Role == SessionRole.Host)
+        {
+            if (_extractReadyPeers.Count >= required || isPlayerDead && required <= 1)
+            {
+                _extractReadyPeers.Clear();
+                OnHostInitiatedSceneChange(SceneLoader.k_SceneName_LobbyMain, SceneTransitionType.FadeOutIn);
+                return true;
+            }
+            _session.BroadcastAll(new StoryEventPacket { Kind = 6, BundleId = $"EXIT:{myId}" }, DeliveryChannel.ReliableOrdered);
+            return false;
+        }
+
+        // Client NEVER returns to Boat alone while Host is still diving or in dialogue!
+        _session.SendTo(PeerId.Host, new StoryEventPacket { Kind = 6, BundleId = $"EXIT:{myId}" }, DeliveryChannel.ReliableOrdered);
+        return false;
+    }
+
+    public void HandlePartyGateEvent(PeerId from, StoryEventPacket ev)
+    {
+        if (_session == null) return;
+        ushort actor = from.Value;
+        int colon = ev.BundleId.IndexOf(':');
+        if (colon >= 0 && ushort.TryParse(ev.BundleId.Substring(colon + 1), out var parsed))
+            actor = parsed;
+
+        if (ev.Kind == 5) // Dive Ready
+        {
+            _diveReadyPeers.Add(actor);
+            if (_session.Role == SessionRole.Host)
+            {
+                if (_diveReadyPeers.Count >= CountPeersOnBoat())
+                {
+                    _diveReadyPeers.Clear();
+                    var panel = UnityEngine.Object.FindFirstObjectByType<LobbyStartGamePanelUI>();
+                    if (panel != null)
+                    {
+                        _bypassPartyGate = true;
+                        try { HarmonyLib.Traverse.Create(panel).Method("StartGame").GetValue(); }
+                        finally { _bypassPartyGate = false; }
+                    }
+                    return;
+                }
+                _session.BroadcastExcept(from, ev, DeliveryChannel.ReliableOrdered);
+            }
+        }
+        else if (ev.Kind == 6) // Return-to-Boat Ready
+        {
+            _extractReadyPeers.Add(actor);
+            if (_session.Role == SessionRole.Host)
+            {
+                if (StorySyncController.Instance != null && StorySyncController.Instance.IsAnyDialogueOrScenarioActive())
+                {
+                    _extractReadyPeers.Remove(actor);
+                    return;
+                }
+                if (_extractReadyPeers.Count >= CountAliveDiversInDive())
+                {
+                    _extractReadyPeers.Clear();
+                    if (Singleton<InGameManager>.hasInstance)
+                    {
+                        _bypassPartyGate = true;
+                        try
+                        {
+                            OnHostInitiatedSceneChange(SceneLoader.k_SceneName_LobbyMain, SceneTransitionType.FadeOutIn);
+                            Singleton<InGameManager>.Instance.GoToLobby();
+                        }
+                        finally { _bypassPartyGate = false; }
+                    }
+                    return;
+                }
+                _session.BroadcastExcept(from, ev, DeliveryChannel.ReliableOrdered);
+            }
+        }
     }
 
     private void ApplyClientSceneTransition(SceneTransitionPacket tr)
@@ -456,15 +676,15 @@ internal static class SceneLoaderGoToLevelPatch
 [HarmonyPatch(typeof(LobbyStartGamePanelUI), "StartGame")]
 internal static class LobbyDiveStartGuardPatch
 {
-    private static bool Prefix() =>
-        SceneSyncController.Instance?.AllowDiveStart() ?? true;
+    private static bool Prefix(LobbyStartGamePanelUI __instance) =>
+        SceneSyncController.Instance?.AllowDiveStart(__instance) ?? true;
 }
 
 [HarmonyPatch(typeof(InGameManager), nameof(InGameManager.GoToLobby))]
 internal static class InGameGoToLobbySyncPatch
 {
-    private static void Prefix() =>
-        SceneSyncController.Instance?.OnHostReturnToLobby();
+    private static bool Prefix(bool isPlayerDead) =>
+        SceneSyncController.Instance?.AllowOrSyncReturnToLobby(isPlayerDead) ?? true;
 }
 
 [HarmonyPatch(typeof(SceneLoader), nameof(SceneLoader.GoToBossScene))]

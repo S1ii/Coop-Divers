@@ -144,7 +144,7 @@ public sealed class HubAndSaveSyncController
             if (path == null || !Singleton<DR.Save.SaveSystem>.hasInstance) return;
             var save = Singleton<DR.Save.SaveSystem>.Instance.GameDataManager?.GameSave;
             if (save == null) return;
-            var json = SerializeWithNewtonsoft(save);
+            var json = SaveDataBase.Serialize(save);
             if (!string.IsNullOrEmpty(json))
                 File.WriteAllText(path, json);
         }
@@ -207,15 +207,38 @@ public sealed class HubAndSaveSyncController
         {
             if (!Singleton<DR.Save.SaveSystem>.hasInstance) return;
             var saveSys = Singleton<DR.Save.SaveSystem>.Instance;
-            // Always prefer live in-memory SaveData on Host so mid-session changes (Farm/Sushi/Story) sync immediately!
-            string gameJson = string.Empty;
+            // Always serialize live in-memory SaveData on Host using Dave the Diver's native SaveDataBase.Serialize
+            // (preserving ObscuredInt/ObscuredString converters and NEVER sending encrypted disk strings!)
+            string gameJson = "{}";
             if (saveSys.GameDataManager?.GameSave != null)
-                gameJson = SerializeWithNewtonsoft(saveSys.GameDataManager.GameSave) ?? string.Empty;
-            if (string.IsNullOrWhiteSpace(gameJson))
-                gameJson = saveSys.GameDataManager?.GetDataStringFromFile(0, SaveSlotType.Auto) ?? "{}";
-            if (string.IsNullOrWhiteSpace(gameJson)) gameJson = "{}";
-            string playerJson = saveSys.PlayerDataManager?.GetDataStringFromFile(0, SaveSlotType.Auto) ?? "{}";
-            string photoJson = saveSys.PhotoDataManager?.GetDataStringFromFile(0, SaveSlotType.Auto) ?? "{}";
+            {
+                var s = SaveDataBase.Serialize(saveSys.GameDataManager.GameSave);
+                if (!string.IsNullOrWhiteSpace(s) && s.TrimStart().StartsWith("{")) gameJson = s;
+            }
+
+            string playerJson = "{}";
+            try
+            {
+                var pData = Traverse.Create(saveSys.PlayerDataManager).Property("Data").GetValue<SavePlayerData>();
+                if (pData != null)
+                {
+                    var s = SaveDataBase.Serialize(pData);
+                    if (!string.IsNullOrWhiteSpace(s) && s.TrimStart().StartsWith("{")) playerJson = s;
+                }
+            }
+            catch { }
+
+            string photoJson = "{}";
+            try
+            {
+                var phData = Traverse.Create(saveSys.PhotoDataManager).Property("Data").GetValue<SavePhotoData>();
+                if (phData != null)
+                {
+                    var s = SaveDataBase.Serialize(phData);
+                    if (!string.IsNullOrWhiteSpace(s) && s.TrimStart().StartsWith("{")) photoJson = s;
+                }
+            }
+            catch { }
 
             var bundle = SaveBundleCodec.Pack(gameJson, playerJson, photoJson);
             var chunks = SaveBundleCodec.SplitIntoChunks(_nextTransferId++, bundle);
@@ -263,17 +286,21 @@ public sealed class HubAndSaveSyncController
                         try
                         {
                             var profJson = File.ReadAllText(profilePath);
-                            if (saveSys.GameDataManager.TryLoadFromJson(profJson, out var profData) && profData != null
-                                && profData.GameInfo?.IntroChecked == true)
+                            if (!string.IsNullOrWhiteSpace(profJson) && profJson.TrimStart().StartsWith("{"))
                             {
-                                preservedPersonal = CapturePersonalFields(profData);
+                                var profData = SaveDataBase.Deserialize<SaveData>(SaveDataType.GameData, profJson);
+                                if (profData != null && profData.GameInfo?.IntroChecked == true)
+                                    preservedPersonal = CapturePersonalFields(profData);
                             }
                         }
                         catch { }
                     }
                 }
 
-                if (saveSys.GameDataManager.TryLoadFromJson(gameJson, out var gData) && gData != null)
+                // Deserialize directly via SaveDataBase.Deserialize (bypasses Dave's TryLoadFromJson bug where
+                // !converted XOR-encrypts already-decrypted JSON and throws JsonReaderException '<' / '+')!
+                var gData = SaveDataBase.Deserialize<SaveData>(SaveDataType.GameData, gameJson);
+                if (gData != null)
                 {
                     // Guard: never overwrite an already-initialized campaign save with a blank Title default!
                     if (_clientHasLoadedCampaignOnce && gData.GameInfo?.IntroChecked != true)
@@ -294,14 +321,16 @@ public sealed class HubAndSaveSyncController
                     loadedGame = true;
                 }
             }
-            if (!string.IsNullOrWhiteSpace(photoJson) && photoJson != "{}" && saveSys.PhotoDataManager != null)
+            if (!string.IsNullOrWhiteSpace(photoJson) && photoJson != "{}" && photoJson.TrimStart().StartsWith("{") && saveSys.PhotoDataManager != null)
             {
-                if (saveSys.PhotoDataManager.TryLoadFromJson(photoJson, out var phData) && phData != null)
+                var phData = SaveDataBase.Deserialize<SavePhotoData>(SaveDataType.PhotoData, photoJson);
+                if (phData != null)
                     saveSys.PhotoDataManager.SetLoadedData(phData);
             }
-            if (!string.IsNullOrWhiteSpace(playerJson) && playerJson != "{}" && saveSys.PlayerDataManager != null)
+            if (!string.IsNullOrWhiteSpace(playerJson) && playerJson != "{}" && playerJson.TrimStart().StartsWith("{") && saveSys.PlayerDataManager != null)
             {
-                if (saveSys.PlayerDataManager.TryLoadFromJson(playerJson, out var plData) && plData != null)
+                var plData = SaveDataBase.Deserialize<SavePlayerData>(SaveDataType.PlayerData, playerJson);
+                if (plData != null)
                     saveSys.PlayerDataManager.SetLoadedData(plData);
             }
 

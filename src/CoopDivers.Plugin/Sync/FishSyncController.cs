@@ -38,6 +38,7 @@ public sealed class FishSyncController
         public bool IsSleep;
         public bool IsCaptured;
         public bool HasSnapshot;
+        public double LastSnapshotTime;
         public bool AiDisabled;
         public bool IsLocallyHooked;
     }
@@ -82,6 +83,7 @@ public sealed class FishSyncController
         _clientFish.Clear();
         _instanceIdToFishId.Clear();
         _hostRemoteHooks.Clear();
+        _autoActivatorExpandedForScene = false;
         Ledger.Clear();
     }
 
@@ -219,13 +221,69 @@ public sealed class FishSyncController
             if (now - _lastBatchSend >= 0.05) // 20 Hz smooth fish sync
             {
                 _lastBatchSend = now;
+                KeepFishAwakeNearRemoteDivers();
                 SendHostFishBatches();
             }
         }
         else if (_session.Role == SessionRole.Client)
         {
-            InterpolateClientFish(dt);
+            InterpolateClientFish(now, dt);
         }
+    }
+
+    private bool _autoActivatorExpandedForScene;
+
+    /// <summary>
+    /// Prevents Host's camera-based AutoActivatorJob from freezing/culling fish &amp; spawners near remote teammates
+    /// (fixes the invisible "world boundary wall" where fish &amp; world props stopped moving beyond Host's screen edge!).
+    /// </summary>
+    private void KeepFishAwakeNearRemoteDivers()
+    {
+        ExpandAutoActivatorBoundsForCoop();
+
+        var diverSync = DiverSyncController.Instance;
+        if (_session == null || diverSync == null || _hostFish.Count == 0) return;
+
+        foreach (var kv in _hostFish)
+        {
+            var f = kv.Value;
+            if (f == null || f.IsDead() || f.IsFishCaptured) continue;
+            var fp = f.transform.position;
+            foreach (var d in diverSync.Ledger.Divers)
+            {
+                if (d.Key == PeerId.Host || d.Value.IsDead) continue;
+                float dx = d.Value.X - fp.x;
+                float dy = d.Value.Y - fp.y;
+                if (dx * dx + dy * dy <= 2500f) // 50m radius around any remote diver
+                {
+                    if (!f.enabled) f.enabled = true;
+                    if (f.FishAnimator != null && !f.FishAnimator.enabled) f.FishAnimator.enabled = true;
+                    if (f.FishBodyRenderer != null && !f.FishBodyRenderer.enabled) f.FishBodyRenderer.enabled = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    private void ExpandAutoActivatorBoundsForCoop()
+    {
+        if (_autoActivatorExpandedForScene || _session == null || !_session.IsConnected || _session.Peers.Count <= 1)
+            return;
+        try
+        {
+            if (!AutoActivator.Singleton<AutoActivatorJob>.hasInstance) return;
+            var job = AutoActivator.Singleton<AutoActivatorJob>.Instance;
+            if (job == null) return;
+            if (job.outRangeAdded < 50f)
+                job.outRangeAdded = 50f;
+            var tr = Traverse.Create(job);
+            tr.Field("k_AddModifiedInRange_X").SetValue(50f);
+            tr.Field("k_AddModifiedOutRange_X").SetValue(55f);
+            tr.Field("k_AddModifiedInRange_Y").SetValue(50f);
+            tr.Field("k_AddModifiedOutRange_Y").SetValue(55f);
+            _autoActivatorExpandedForScene = true;
+        }
+        catch { }
     }
 
     private void UpdateHostRemoteHookedFish(double now, float dt)
@@ -354,7 +412,7 @@ public sealed class FishSyncController
         return null;
     }
 
-    private void InterpolateClientFish(float dt)
+    private void InterpolateClientFish(double now, float dt)
     {
         var locallyHooked = GetLocallyHookedFish();
 
@@ -371,6 +429,16 @@ public sealed class FishSyncController
             }
 
             if (!target.HasSnapshot) continue;
+
+            // Safety fallback: if Host stopped sending updates for a fish far away (>1.5s), never freeze it dead!
+            if (now - target.LastSnapshotTime > 1.5)
+            {
+                if (target.AiDisabled && !target.IsDead && !target.IsCorpse && !target.IsCaptured)
+                {
+                    try { target.Fish.EnableBehaviorTree(true); target.AiDisabled = false; } catch { }
+                }
+                continue;
+            }
 
             // Disable competing BehaviorTree AI on Client so fish NEVER blink, jitter, or fight Host snapshots!
             if (!target.AiDisabled && !target.IsDead && !target.IsCorpse && !target.IsCaptured)
@@ -499,6 +567,7 @@ public sealed class FishSyncController
                         ct.TargetRot = e.RotationDeg;
                         ct.FlipX = e.FlipX;
                         ct.HasSnapshot = true;
+                        ct.LastSnapshotTime = Time.unscaledTimeAsDouble;
                         bool nowDead = (e.Flags & 1) != 0;
                         if (nowDead && !ct.IsDead && !ct.Fish.IsDead())
                         {
@@ -689,4 +758,20 @@ internal static class FishDisappearSyncPatch
 {
     private static void Postfix(FishAISystem __instance) =>
         FishSyncController.Instance?.NotifyFishLifecycle(__instance, 3);
+}
+
+[HarmonyPatch(typeof(AutoActivatorJob), nameof(AutoActivatorJob.RequestManagement), new[] { typeof(Component) })]
+internal static class AutoActivatorMultiplayerRangePatch
+{
+    private static void Postfix(ref AutoActivatorJob.LODData __result)
+    {
+        if (__result == null) return;
+        var rt = Bootstrap.CoopRuntimeBehaviour.Instance;
+        if (rt != null && rt.Session != null && rt.Session.IsConnected && rt.Session.Peers.Count > 1)
+        {
+            // Expand viewport culling range massively during co-op so fish & world props never freeze at Host's screen edge!
+            if (__result.customOutRange < 80f)
+                __result.customOutRange = 80f;
+        }
+    }
 }

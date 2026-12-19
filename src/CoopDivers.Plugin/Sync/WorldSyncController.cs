@@ -163,6 +163,16 @@ public sealed class WorldSyncController
             _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
     }
 
+    public bool AllowEscapeInteract(string kind, Component comp)
+    {
+        if (_applyingRemote || _session == null || !_session.IsConnected || _session.Peers.Count <= 1)
+            return true;
+
+        // Route Escape Pods & Escape Mirrors through the exact same symmetric party ready-check
+        // and dialogue-active lock as Boat return so Client can NEVER abandon Host mid-dialogue!
+        return SceneSyncController.Instance?.AllowOrSyncReturnToLobby(isPlayerDead: false) ?? true;
+    }
+
     public void NotifyEscapeTriggered(string kind, Component comp)
     {
         if (_session == null || !_session.IsConnected) return;
@@ -184,19 +194,6 @@ public sealed class WorldSyncController
             _session.SendChat(UI.NativeCoopTheme.L(
                 $"{myName} активировал {via} — возвращаемся на лодку!",
                 $"{myName} activated {via} — extracting party to Boat!"));
-        }
-        else
-        {
-            // Split-exit safe flow: Client extracts cleanly to Boat with pooled catches WITHOUT kicking Host out of the dive!
-            _session.SendTo(PeerId.Host, new WorldInteractionRequestPacket
-            {
-                SceneEpoch = _session.SceneEpoch,
-                ObjectId = id,
-                Kind = kind == "EscapeMirror" ? (byte)3 : (byte)2
-            }, DeliveryChannel.ReliableOrdered);
-            _session.SendChat(UI.NativeCoopTheme.L(
-                $"{myName} поднялся на лодку через {via} (улов сохранён).",
-                $"{myName} extracted to Boat via {via} (catches pooled)."));
         }
     }
 
@@ -329,6 +326,9 @@ internal static class PickupInteractSyncPatch
 [HarmonyPatch(typeof(EscapePodZone), nameof(EscapePodZone.SuccessInteract))]
 internal static class EscapePodSyncPatch
 {
+    private static bool Prefix(EscapePodZone __instance) =>
+        WorldSyncController.Instance?.AllowEscapeInteract("EscapePod", __instance) ?? true;
+
     private static void Postfix(EscapePodZone __instance) =>
         WorldSyncController.Instance?.NotifyEscapeTriggered("EscapePod", __instance);
 }
@@ -336,6 +336,9 @@ internal static class EscapePodSyncPatch
 [HarmonyPatch(typeof(EscapeMirror), nameof(EscapeMirror.SuccessInteract))]
 internal static class EscapeMirrorSyncPatch
 {
+    private static bool Prefix(EscapeMirror __instance) =>
+        WorldSyncController.Instance?.AllowEscapeInteract("EscapeMirror", __instance) ?? true;
+
     private static void Postfix(EscapeMirror __instance) =>
         WorldSyncController.Instance?.NotifyEscapeTriggered("EscapeMirror", __instance);
 }

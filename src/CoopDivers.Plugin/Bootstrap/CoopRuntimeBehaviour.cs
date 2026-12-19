@@ -275,6 +275,7 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
         FishSync.OnPeerLeft(peer);
         SushiSync.OnPeerLeft(peer);
         MinigameSync.OnPeerLeft(peer);
+        StorySync.OnPeerLeft(peer);
     }
 
     private void DispatchPacket(PeerId from, INetPacket pkt)
@@ -305,6 +306,9 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
             case SaveChunkPacket or SaveAckPacket or EconomyDeltaPacket or IngredientsDeltaPacket or DiverLootEventPacket:
                 HubAndSaveSync.HandlePacket(from, pkt);
                 break;
+            case StoryEventPacket ev when ev.Kind == 5 || ev.Kind == 6:
+                SceneSync.HandlePartyGateEvent(from, ev);
+                break;
             case StoryEventPacket or DialogueSyncPacket or DialogueChoicePacket or MissionSyncPacket or TimelineSyncPacket or DayStateSyncPacket:
                 StorySync.HandlePacket(from, pkt);
                 break;
@@ -334,6 +338,7 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
         BossSync?.Tick(now, dt);
         SushiSync?.Tick(now);
         HubAndSaveSync?.Tick(now);
+        StorySync?.Tick();
         MinigameSync?.Tick(now);
         _ui?.OnUpdate();
     }
@@ -595,6 +600,7 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
                 ? Singleton<GlobalSceneLoader>.Instance.sceneLoader
                 : UnityEngine.Object.FindFirstObjectByType<SceneLoader>();
             if (loader == null) return (404, "{\"ok\":false,\"error\":\"SceneLoader not found\"}");
+            if (loader.IsChangingScene) return (200, "{\"ok\":false,\"busy\":true,\"error\":\"SceneLoader.IsChangingScene\"}");
 
             if (SingletonNoMono<SceneContext>.hasInstance)
             {
@@ -690,6 +696,7 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
                 ? Singleton<GlobalSceneLoader>.Instance.sceneLoader
                 : UnityEngine.Object.FindFirstObjectByType<SceneLoader>();
             if (loader == null) return (404, "{\"ok\":false,\"error\":\"SceneLoader not found\"}");
+            if (loader.IsChangingScene) return (200, "{\"ok\":false,\"busy\":true,\"error\":\"SceneLoader.IsChangingScene\"}");
             if (Singleton<InGameManager>.hasInstance)
             {
                 // Unload Blue Hole additive layers cleanly via empty scene before entering Sushi Bar
@@ -718,6 +725,7 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
                 ? Singleton<GlobalSceneLoader>.Instance.sceneLoader
                 : UnityEngine.Object.FindFirstObjectByType<SceneLoader>();
             if (loader == null) return (404, "{\"ok\":false,\"error\":\"SceneLoader not found\"}");
+            if (loader.IsChangingScene) return (200, "{\"ok\":false,\"busy\":true,\"error\":\"SceneLoader.IsChangingScene\"}");
             loader.GoToFarm(SceneTransitionType.FadeOutIn);
             return (200, "{\"ok\":true,\"via\":\"SceneLoader.GoToFarm\"}");
         }
