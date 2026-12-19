@@ -481,10 +481,10 @@ public sealed class LobbyMenuUI
         rt.anchorMin = new Vector2(0.5f, 1f);
         rt.anchorMax = new Vector2(0.5f, 1f);
         rt.pivot = new Vector2(0.5f, 1f);
-        rt.sizeDelta = new Vector2(760f, 52f);
+        rt.sizeDelta = new Vector2(920f, 52f);
         rt.anchoredPosition = new Vector2(0f, -22f);
 
-        _voteBannerText = NativeCoopTheme.CreateText(bg.transform, "Text", "", 20f, NativeCoopTheme.TextGold, TextAlignmentOptions.Center, FontStyles.Bold);
+        _voteBannerText = NativeCoopTheme.CreateText(bg.transform, "Text", "", 19f, NativeCoopTheme.TextGold, TextAlignmentOptions.Center, FontStyles.Bold);
         NativeCoopTheme.StretchFill(_voteBannerText.rectTransform, 18, 18, 6, 6);
     }
 

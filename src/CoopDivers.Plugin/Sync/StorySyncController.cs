@@ -6,15 +6,18 @@ using CoopDivers.Core.Session;
 using CoopDivers.Core.Transport;
 using CoopDivers.Plugin.UI;
 using HarmonyLib;
+using UnityEngine;
 using UnityEngine.SceneManagement;
+using UnityEngine.UI;
 
 namespace CoopDivers.Plugin.Sync;
 
 /// <summary>
 /// Synchronizes DayManager phase progression, LOCKSTEP VOTE-TO-ADVANCE Dialogues &amp; Choices
-/// (neither Host nor Client skips ahead alone — everyone confirms!), ScenarioManager milestones,
-/// MissionManager accepts, TutorialManager steps (with clean intermediate marker cleanup),
-/// TimelineManager cutscenes (Play &amp; Skip), and StealthContentsManager GameOver/Restart.
+/// (intercepting real ChoiceDialoguePanel button clicks with deterministic single-decision consensus —
+/// zero softlocks even when players pick different options!), ScenarioManager cutscene/animation playback
+/// (StartScenarioInternal), scene-embedded TimelineController animations, MissionManager accepts,
+/// TutorialManager steps (with clean intermediate marker cleanup), and Stealth GameOver/Restart.
 /// </summary>
 public sealed class StorySyncController
 {
@@ -30,6 +33,16 @@ public sealed class StorySyncController
     private readonly Dictionary<ushort, int> _dialogueChoiceVotes = new();
     private bool _wasDialoguePlaying;
 
+    // Real ChoiceDialoguePanel button interception (replaces broken dead ExcuteFirst/Second hooks!)
+    private ChoiceDialoguePanel? _activeChoicePanel;
+    private readonly Dictionary<int, Button.ButtonClickedEvent> _choiceOriginalClicks = new();
+
+    // Deferred remote scenario & scene-timeline playback (deduplicates auto-triggered scene cutscenes)
+    private readonly Dictionary<string, double> _recentlyStartedScenarios = new(StringComparer.Ordinal);
+    private readonly List<(string BundleId, double ExecuteAt)> _pendingRemoteScenarios = new();
+    private readonly Dictionary<string, double> _recentlyStartedSceneTimelines = new(StringComparer.Ordinal);
+    private readonly List<(string ObjName, double ExecuteAt)> _pendingRemoteSceneTimelines = new();
+
     public string ActiveVoteBanner { get; private set; } = string.Empty;
 
     public StorySyncController(ManualLogSource log)
@@ -41,17 +54,49 @@ public sealed class StorySyncController
     public void Bind(CoopSession session)
     {
         _session = session;
-        ClearVotes();
+        ClearAllState();
     }
 
-    public void OnSceneReset() => ClearVotes();
+    public void OnSceneReset() => ClearAllState();
 
     public void OnPeerLeft(PeerId peer)
     {
         _dialogueAdvanceVotes.Remove(peer.Value);
         _dialogueSkipVotes.Remove(peer.Value);
         _dialogueChoiceVotes.Remove(peer.Value);
+
+        // If a peer left while a vote was waiting on them, re-evaluate immediately so nobody softlocks!
+        if (_session != null && _session.Role == SessionRole.Host && _session.IsConnected)
+        {
+            int required = CountPeersInSameScene();
+            if (_dialogueChoiceVotes.Count > 0 && _dialogueChoiceVotes.Count >= required)
+            {
+                ResolveAndExecuteHostChoice();
+                return;
+            }
+            if (_dialogueSkipVotes.Count > 0 && _dialogueSkipVotes.Count >= required)
+            {
+                _session.BroadcastAll(new DialogueSyncPacket { Action = 3 }, DeliveryChannel.ReliableOrdered);
+                ExecuteDialogueSkipLocal();
+                return;
+            }
+            if (_dialogueAdvanceVotes.Count > 0 && _dialogueAdvanceVotes.Count >= required)
+            {
+                _session.BroadcastAll(new DialogueSyncPacket { Action = 1 }, DeliveryChannel.ReliableOrdered);
+                ExecuteDialogueContinueLocal();
+                return;
+            }
+        }
         RecomputeVoteBanner();
+    }
+
+    private void ClearAllState()
+    {
+        ClearVotes();
+        _activeChoicePanel = null;
+        _choiceOriginalClicks.Clear();
+        _pendingRemoteScenarios.Clear();
+        _pendingRemoteSceneTimelines.Clear();
     }
 
     private void ClearVotes()
@@ -77,10 +122,107 @@ public sealed class StorySyncController
 
     public void Tick()
     {
+        double now = Time.unscaledTimeAsDouble;
+
         bool playing = Singleton<DialogueManager>.hasInstance && Singleton<DialogueManager>.Instance.IsPlaying;
         if (!playing && _wasDialoguePlaying)
             ClearVotes();
         _wasDialoguePlaying = playing;
+
+        // Clear stale choice votes if the choice panel closed on its own
+        if (_activeChoicePanel != null && !_activeChoicePanel.gameObject.activeInHierarchy)
+        {
+            _activeChoicePanel = null;
+            _choiceOriginalClicks.Clear();
+            if (_dialogueChoiceVotes.Count > 0)
+            {
+                _dialogueChoiceVotes.Clear();
+                RecomputeVoteBanner();
+            }
+        }
+
+        ProcessPendingRemoteScenarios(now);
+        ProcessPendingRemoteSceneTimelines(now);
+    }
+
+    private void ProcessPendingRemoteScenarios(double now)
+    {
+        if (_pendingRemoteScenarios.Count == 0) return;
+        for (int i = _pendingRemoteScenarios.Count - 1; i >= 0; i--)
+        {
+            var item = _pendingRemoteScenarios[i];
+            if (now < item.ExecuteAt) continue;
+            _pendingRemoteScenarios.RemoveAt(i);
+
+            try
+            {
+                if (!Singleton<ScenarioManager>.hasInstance) continue;
+                if (_recentlyStartedScenarios.TryGetValue(item.BundleId, out double lastAt) && now - lastAt < 4.5)
+                    continue;
+
+                var sm = Singleton<ScenarioManager>.Instance;
+                var cachedId = Traverse.Create(sm).Field("log_cached_played_dialogID").GetValue<string>();
+                if (sm.IsPlaying && string.Equals(cachedId, item.BundleId, StringComparison.Ordinal))
+                    continue;
+                if (sm.IsPlaying)
+                    continue; // Don't clobber an unrelated active cutscene
+
+                _recentlyStartedScenarios[item.BundleId] = now;
+                _applyingRemote = true;
+                try
+                {
+                    sm.StartScenario(item.BundleId, null);
+                    _log.LogInfo($"[StorySync] Triggered remote scene scenario/animation: {item.BundleId}");
+                }
+                finally { _applyingRemote = false; }
+            }
+            catch (Exception ex)
+            {
+                _log.LogWarning($"[StorySync] Remote scenario '{item.BundleId}' skipped: {ex.Message}");
+            }
+        }
+    }
+
+    private void ProcessPendingRemoteSceneTimelines(double now)
+    {
+        if (_pendingRemoteSceneTimelines.Count == 0) return;
+        for (int i = _pendingRemoteSceneTimelines.Count - 1; i >= 0; i--)
+        {
+            var item = _pendingRemoteSceneTimelines[i];
+            if (now < item.ExecuteAt) continue;
+            _pendingRemoteSceneTimelines.RemoveAt(i);
+
+            try
+            {
+                if (_recentlyStartedSceneTimelines.TryGetValue(item.ObjName, out double lastAt) && now - lastAt < 4.5)
+                    continue;
+                if (TimelineManager.Instance == null) continue;
+                var cur = TimelineManager.Instance.currentTimeline;
+                if (cur != null && string.Equals(cur.gameObject.name, item.ObjName, StringComparison.Ordinal))
+                    continue;
+
+                TimelineController? found = null;
+                foreach (var tc in UnityEngine.Object.FindObjectsByType<TimelineController>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+                {
+                    if (tc != null && string.Equals(tc.gameObject.name, item.ObjName, StringComparison.Ordinal))
+                    {
+                        found = tc;
+                        break;
+                    }
+                }
+                if (found == null) continue;
+
+                _recentlyStartedSceneTimelines[item.ObjName] = now;
+                _applyingRemote = true;
+                try
+                {
+                    TimelineManager.Instance.PlayController(found, null, 0);
+                    _log.LogInfo($"[StorySync] Triggered remote scene TimelineController: {item.ObjName}");
+                }
+                finally { _applyingRemote = false; }
+            }
+            catch { }
+        }
     }
 
     private int CountPeersInSameScene()
@@ -109,11 +251,22 @@ public sealed class StorySyncController
 
         if (_dialogueChoiceVotes.Count > 0)
         {
-            bool iVoted = _dialogueChoiceVotes.ContainsKey(myId);
+            bool iVoted = _dialogueChoiceVotes.TryGetValue(myId, out int myChoice);
             int total = Math.Max(baseTotal, Math.Max(_dialogueChoiceVotes.Count + (iVoted ? 0 : 1), 2));
-            ActiveVoteBanner = iVoted
-                ? NativeCoopTheme.L($"Ожидание выбора напарника... ({_dialogueChoiceVotes.Count}/{total})", $"Waiting for teammate's choice... ({_dialogueChoiceVotes.Count}/{total})")
-                : NativeCoopTheme.L($"Напарник выбрал вариант — выберите свой ({_dialogueChoiceVotes.Count}/{total})", $"Teammate voted — pick your choice ({_dialogueChoiceVotes.Count}/{total})");
+            if (iVoted)
+            {
+                ActiveVoteBanner = NativeCoopTheme.L(
+                    $"Ожидание выбора напарника (ваш выбор: #{myChoice + 1})... ({_dialogueChoiceVotes.Count}/{total})",
+                    $"Waiting for teammate's choice (you picked #{myChoice + 1})... ({_dialogueChoiceVotes.Count}/{total})");
+            }
+            else
+            {
+                int otherPick = 0;
+                foreach (var kv in _dialogueChoiceVotes) { otherPick = kv.Value; break; }
+                ActiveVoteBanner = NativeCoopTheme.L(
+                    $"Напарник выбрал вариант #{otherPick + 1} — выберите свой ({_dialogueChoiceVotes.Count}/{total})",
+                    $"Teammate picked option #{otherPick + 1} — pick your choice ({_dialogueChoiceVotes.Count}/{total})");
+            }
             return;
         }
 
@@ -183,13 +336,11 @@ public sealed class StorySyncController
                 _session.BroadcastAll(new DialogueSyncPacket { Action = 1 }, DeliveryChannel.ReliableOrdered);
                 return true;
             }
-            // Tell clients Host is ready and waiting for them!
             _session.BroadcastAll(new DialogueChoicePacket { IsAdvanceVote = true, ChoiceIndex = myId }, DeliveryChannel.ReliableOrdered);
             RecomputeVoteBanner();
             return false;
         }
 
-        // Client votes to continue -> Host advances everyone once all peers voted!
         _session.SendTo(PeerId.Host, new DialogueChoicePacket { IsAdvanceVote = true, ChoiceIndex = myId }, DeliveryChannel.ReliableOrdered);
         RecomputeVoteBanner();
         return false;
@@ -230,13 +381,59 @@ public sealed class StorySyncController
         return false;
     }
 
-    public bool AllowOrSyncDialogueChoice(int choiceIndex)
+    /// <summary>
+    /// Wraps EVERY real ChoiceDialoguePanel button click (mouse, keyboard Enter/Space, gamepad, 2/3/4 choices)
+    /// so players ALWAYS vote and execute ONE deterministic unified choice (zero softlocks!).
+    /// </summary>
+    public void WrapChoiceButtons(ChoiceDialoguePanel panel, ScenarioButtonInfo? buttonInfo)
     {
-        if (_applyingRemote || _session == null || !_session.IsConnected || _session.Peers.Count <= 1)
-            return true;
+        if (panel == null || buttonInfo == null || panel.chocieButtonPanel == null)
+            return;
+
+        _activeChoicePanel = panel;
+        _choiceOriginalClicks.Clear();
+        _dialogueChoiceVotes.Clear();
+        RecomputeVoteBanner();
+
+        int count = Math.Min(buttonInfo.checkChoiceList.Count, panel.chocieButtonPanel.Count);
+        for (int i = 0; i < count; i++)
+        {
+            var btnPanel = panel.chocieButtonPanel[i];
+            if (btnPanel == null || btnPanel.choiceButton == null) continue;
+
+            var originalOnClick = btnPanel.choiceButton.onClick;
+            _choiceOriginalClicks[i] = originalOnClick;
+
+            int capturedIdx = i;
+            var wrapped = new Button.ButtonClickedEvent();
+            wrapped.AddListener(() => OnLocalChoiceClicked(panel, capturedIdx));
+            btnPanel.choiceButton.onClick = wrapped;
+        }
+    }
+
+    private void OnLocalChoiceClicked(ChoiceDialoguePanel panel, int choiceIndex)
+    {
+        if (_applyingRemote || _session == null || !_session.IsConnected || _session.Peers.Count <= 1 || Bootstrap.SilentBackgroundMode.IsActive)
+        {
+            ExecuteDialogueChoiceLocal(choiceIndex);
+            return;
+        }
 
         int required = CountPeersInSameScene();
-        if (required <= 1) return true;
+        if (required <= 1)
+        {
+            ExecuteDialogueChoiceLocal(choiceIndex);
+            return;
+        }
+
+        // Tactile feedback so the player immediately sees their vote registered (and can switch before partner votes)
+        try
+        {
+            SoundConfigManager.commonButtonClick?.PlaySound();
+            if (panel != null && panel.gameObject.activeInHierarchy)
+                panel.OnFocusButton(choiceIndex);
+        }
+        catch { }
 
         ushort myId = _session.LocalPeerId.Value;
         _dialogueChoiceVotes[myId] = choiceIndex;
@@ -245,18 +442,87 @@ public sealed class StorySyncController
         {
             if (_dialogueChoiceVotes.Count >= required)
             {
-                ClearVotes();
-                _session.BroadcastAll(new DialogueChoicePacket { ChoiceIndex = choiceIndex, IsAdvanceVote = false, BundleId = "EXEC" }, DeliveryChannel.ReliableOrdered);
-                return true;
+                ResolveAndExecuteHostChoice();
+                return;
             }
             _session.BroadcastAll(new DialogueChoicePacket { ChoiceIndex = choiceIndex, IsAdvanceVote = false, BundleId = $"VOTE:{myId}" }, DeliveryChannel.ReliableOrdered);
             RecomputeVoteBanner();
-            return false;
+            return;
         }
 
         _session.SendTo(PeerId.Host, new DialogueChoicePacket { ChoiceIndex = choiceIndex, IsAdvanceVote = false, BundleId = $"VOTE:{myId}" }, DeliveryChannel.ReliableOrdered);
         RecomputeVoteBanner();
-        return false;
+    }
+
+    private void ResolveAndExecuteHostChoice()
+    {
+        if (_session == null) return;
+
+        // Deterministic single-decision consensus: majority wins; on 1:1 tie Host's choice wins so NO softlock can EVER occur!
+        var counts = new Dictionary<int, int>();
+        foreach (var pick in _dialogueChoiceVotes.Values)
+        {
+            counts.TryGetValue(pick, out int c);
+            counts[pick] = c + 1;
+        }
+
+        int hostPick = _dialogueChoiceVotes.TryGetValue(PeerId.Host.Value, out int hp) ? hp : 0;
+        int winningChoice = hostPick;
+        int bestCount = -1;
+        foreach (var kv in counts)
+        {
+            if (kv.Value > bestCount || (kv.Value == bestCount && kv.Key == hostPick))
+            {
+                bestCount = kv.Value;
+                winningChoice = kv.Key;
+            }
+        }
+
+        if (counts.Count > 1)
+        {
+            _session.SendChat(NativeCoopTheme.L(
+                $"Голоса разделились — принято единое решение: вариант #{winningChoice + 1}.",
+                $"Split vote resolved — unified choice: option #{winningChoice + 1}."));
+        }
+
+        _session.BroadcastAll(new DialogueChoicePacket
+        {
+            ChoiceIndex = winningChoice,
+            IsAdvanceVote = false,
+            BundleId = "EXEC"
+        }, DeliveryChannel.ReliableOrdered);
+        ExecuteDialogueChoiceLocal(winningChoice);
+    }
+
+    public void NotifyScenarioStarted(string? bundleId)
+    {
+        if (_applyingRemote || string.IsNullOrEmpty(bundleId) || _session == null || !_session.IsConnected || _session.Peers.Count <= 1)
+            return;
+
+        double now = Time.unscaledTimeAsDouble;
+        _recentlyStartedScenarios[bundleId] = now;
+
+        var pkt = new StoryEventPacket { Kind = 7, BundleId = bundleId };
+        if (_session.Role == SessionRole.Host)
+            _session.BroadcastAll(pkt, DeliveryChannel.ReliableOrdered);
+        else
+            _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
+    }
+
+    public void NotifySceneTimelinePlayed(TimelineController? controller, int tid)
+    {
+        if (_applyingRemote || controller == null || tid > 0 || _session == null || !_session.IsConnected || _session.Peers.Count <= 1)
+            return;
+
+        string objName = controller.gameObject.name;
+        if (string.IsNullOrEmpty(objName)) return;
+
+        _recentlyStartedSceneTimelines[objName] = Time.unscaledTimeAsDouble;
+        var pkt = new StoryEventPacket { Kind = 8, BundleId = objName };
+        if (_session.Role == SessionRole.Host)
+            _session.BroadcastAll(pkt, DeliveryChannel.ReliableOrdered);
+        else
+            _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
     }
 
     public void NotifyMissionAccepted(int missionId)
@@ -279,16 +545,24 @@ public sealed class StorySyncController
 
     public void NotifyTimelinePlayed(int tid)
     {
-        if (_applyingRemote || _session == null || !_session.IsConnected || _session.Role != SessionRole.Host || tid <= 0)
+        if (_applyingRemote || _session == null || !_session.IsConnected || tid <= 0)
             return;
-        _session.BroadcastAll(new TimelineSyncPacket { TimelineTid = tid, Action = 0 }, DeliveryChannel.ReliableOrdered);
+        var pkt = new TimelineSyncPacket { TimelineTid = tid, Action = 0 };
+        if (_session.Role == SessionRole.Host)
+            _session.BroadcastAll(pkt, DeliveryChannel.ReliableOrdered);
+        else
+            _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
     }
 
     public void NotifyTimelineSkipped()
     {
-        if (_applyingRemote || _session == null || !_session.IsConnected || _session.Role != SessionRole.Host)
+        if (_applyingRemote || _session == null || !_session.IsConnected)
             return;
-        _session.BroadcastAll(new TimelineSyncPacket { TimelineTid = 0, Action = 2 }, DeliveryChannel.ReliableOrdered);
+        var pkt = new TimelineSyncPacket { TimelineTid = 0, Action = 2 };
+        if (_session.Role == SessionRole.Host)
+            _session.BroadcastAll(pkt, DeliveryChannel.ReliableOrdered);
+        else
+            _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
     }
 
     public void NotifyStealthEvent(byte kind)
@@ -299,17 +573,6 @@ public sealed class StorySyncController
             _session.BroadcastAll(pkt, DeliveryChannel.ReliableOrdered);
         else
             _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
-    }
-
-    public bool AllowScenarioDoneSequence()
-    {
-        if (_applyingRemote || _session == null || !_session.IsConnected) return true;
-        if (_session.Role == SessionRole.Host)
-        {
-            _session.BroadcastAll(new StoryEventPacket { Kind = 1 }, DeliveryChannel.ReliableOrdered);
-            return true;
-        }
-        return false;
     }
 
     private void ExecuteDialogueContinueLocal()
@@ -338,15 +601,24 @@ public sealed class StorySyncController
 
     private void ExecuteDialogueChoiceLocal(int choiceIndex)
     {
-        ClearVotes();
-        var panel = UnityEngine.Object.FindFirstObjectByType<ChoiceDialoguePanel>();
-        if (panel == null) return;
-        _applyingRemote = true;
-        try
+        Button.ButtonClickedEvent? orig = null;
+        if (!_choiceOriginalClicks.TryGetValue(choiceIndex, out orig))
         {
-            if (choiceIndex == 0) panel.ExcuteFirstDialogue();
-            else panel.ExcuteSecondDialogue();
+            foreach (var kv in _choiceOriginalClicks)
+            {
+                orig = kv.Value;
+                break;
+            }
         }
+
+        ClearVotes();
+        _activeChoicePanel = null;
+        _choiceOriginalClicks.Clear();
+
+        if (orig == null) return;
+        _applyingRemote = true;
+        try { orig.Invoke(); }
+        catch (Exception ex) { _log.LogWarning($"[StorySync] Choice execute failed: {ex.Message}"); }
         finally { _applyingRemote = false; }
     }
 
@@ -379,14 +651,8 @@ public sealed class StorySyncController
                 break;
 
             case StoryEventPacket ev:
-                if (ev.Kind == 1 && _session.Role == SessionRole.Client && Singleton<ScenarioManager>.hasInstance)
-                {
-                    _applyingRemote = true;
-                    try { Singleton<ScenarioManager>.Instance.SetDoneSequenceEvent(); }
-                    finally { _applyingRemote = false; }
-                }
-                else if (ev.Kind == 2 && SingletonNoMono<TutorialManager>.hasInstance
-                         && Enum.TryParse<TutorialStep>(ev.BundleId, out var tStep))
+                if (ev.Kind == 2 && SingletonNoMono<TutorialManager>.hasInstance
+                    && Enum.TryParse<TutorialStep>(ev.BundleId, out var tStep))
                 {
                     if (_session.Role == SessionRole.Host)
                         _session.BroadcastExcept(from, ev, DeliveryChannel.ReliableOrdered);
@@ -394,7 +660,6 @@ public sealed class StorySyncController
                     _applyingRemote = true;
                     try
                     {
-                        // Cleanly catch up ALL intermediate steps so old markers (e.g. orange waypoint!) deactivate properly!
                         int safety = 0;
                         while (tm.CurrentStep <= tStep && !tm.TutorialAllDone && safety++ < 8)
                         {
@@ -421,9 +686,27 @@ public sealed class StorySyncController
                     try { Singleton<StealthContentsManager>.Instance.RestartGame(); }
                     finally { _applyingRemote = false; }
                 }
+                else if (ev.Kind == 7 && !string.IsNullOrEmpty(ev.BundleId))
+                {
+                    if (_session.Role == SessionRole.Host)
+                        _session.BroadcastExcept(from, ev, DeliveryChannel.ReliableOrdered);
+                    double now = Time.unscaledTimeAsDouble;
+                    if (!_recentlyStartedScenarios.TryGetValue(ev.BundleId, out double lastAt) || now - lastAt >= 4.5)
+                        _pendingRemoteScenarios.Add((ev.BundleId, now + 0.22));
+                }
+                else if (ev.Kind == 8 && !string.IsNullOrEmpty(ev.BundleId))
+                {
+                    if (_session.Role == SessionRole.Host)
+                        _session.BroadcastExcept(from, ev, DeliveryChannel.ReliableOrdered);
+                    double now = Time.unscaledTimeAsDouble;
+                    if (!_recentlyStartedSceneTimelines.TryGetValue(ev.BundleId, out double lastAt) || now - lastAt >= 4.5)
+                        _pendingRemoteSceneTimelines.Add((ev.BundleId, now + 0.15));
+                }
                 break;
 
-            case TimelineSyncPacket tl when _session.Role == SessionRole.Client:
+            case TimelineSyncPacket tl:
+                if (_session.Role == SessionRole.Host)
+                    _session.BroadcastExcept(from, tl, DeliveryChannel.ReliableOrdered);
                 _applyingRemote = true;
                 try
                 {
@@ -489,7 +772,7 @@ public sealed class StorySyncController
             return;
         }
 
-        // Choice panel vote or final execution
+        // Choice panel vote or final single-decision execution
         if (pkt.BundleId == "EXEC" && _session.Role == SessionRole.Client)
         {
             ExecuteDialogueChoiceLocal(pkt.ChoiceIndex);
@@ -505,9 +788,7 @@ public sealed class StorySyncController
         {
             if (_dialogueChoiceVotes.Count >= required)
             {
-                int finalChoice = _dialogueChoiceVotes.TryGetValue(PeerId.Host.Value, out var hostPick) ? hostPick : pkt.ChoiceIndex;
-                _session.BroadcastAll(new DialogueChoicePacket { ChoiceIndex = finalChoice, IsAdvanceVote = false, BundleId = "EXEC" }, DeliveryChannel.ReliableOrdered);
-                ExecuteDialogueChoiceLocal(finalChoice);
+                ResolveAndExecuteHostChoice();
                 return;
             }
             _session.BroadcastExcept(from, pkt, DeliveryChannel.ReliableOrdered);
@@ -537,11 +818,18 @@ internal static class DialogueSkipSyncPatch
         StorySyncController.Instance?.AllowOrSyncDialogueSkip() ?? true;
 }
 
-[HarmonyPatch(typeof(ScenarioManager), nameof(ScenarioManager.SetDoneSequenceEvent))]
-internal static class ScenarioDoneSequenceSyncPatch
+[HarmonyPatch]
+internal static class ScenarioStartSyncPatch
 {
-    private static bool Prefix() =>
-        StorySyncController.Instance?.AllowScenarioDoneSequence() ?? true;
+    private static IEnumerable<System.Reflection.MethodBase> TargetMethods()
+    {
+        foreach (var m in AccessTools.GetDeclaredMethods(typeof(ScenarioManager)))
+            if (m.Name == "StartScenarioInternal")
+                yield return m;
+    }
+
+    private static void Postfix(string dialogueBundleID) =>
+        StorySyncController.Instance?.NotifyScenarioStarted(dialogueBundleID);
 }
 
 [HarmonyPatch(typeof(MissionManager), nameof(MissionManager.AcceptMission))]
@@ -558,26 +846,27 @@ internal static class TutorialProceedSyncPatch
         StorySyncController.Instance?.NotifyTutorialProceeded(step);
 }
 
-[HarmonyPatch(typeof(ChoiceDialoguePanel), nameof(ChoiceDialoguePanel.ExcuteFirstDialogue))]
-internal static class ChoiceDialogueFirstSyncPatch
+[HarmonyPatch(typeof(ChoiceDialoguePanel), nameof(ChoiceDialoguePanel.SetDialogueEntryList))]
+internal static class ChoiceDialogueWrapPatch
 {
-    private static bool Prefix() =>
-        StorySyncController.Instance?.AllowOrSyncDialogueChoice(0) ?? true;
-}
-
-[HarmonyPatch(typeof(ChoiceDialoguePanel), nameof(ChoiceDialoguePanel.ExcuteSecondDialogue))]
-internal static class ChoiceDialogueSecondSyncPatch
-{
-    private static bool Prefix() =>
-        StorySyncController.Instance?.AllowOrSyncDialogueChoice(1) ?? true;
+    private static void Postfix(ChoiceDialoguePanel __instance, ScenarioButtonInfo buttonInfo) =>
+        StorySyncController.Instance?.WrapChoiceButtons(__instance, buttonInfo);
 }
 
 [HarmonyPatch(typeof(TimelineManager), nameof(TimelineManager.Play),
-    new[] { typeof(int), typeof(Action), typeof(Action<bool>), typeof(bool), typeof(UnityEngine.Vector3?) })]
+    new[] { typeof(int), typeof(Action), typeof(Action<bool>), typeof(bool), typeof(Vector3?) })]
 internal static class TimelinePlaySyncPatch
 {
     private static void Postfix(int tid) =>
         StorySyncController.Instance?.NotifyTimelinePlayed(tid);
+}
+
+[HarmonyPatch(typeof(TimelineManager), nameof(TimelineManager.PlayController),
+    new[] { typeof(TimelineController), typeof(Action<bool>), typeof(int) })]
+internal static class TimelinePlayControllerSyncPatch
+{
+    private static void Postfix(TimelineController controller, int tid) =>
+        StorySyncController.Instance?.NotifySceneTimelinePlayed(controller, tid);
 }
 
 [HarmonyPatch(typeof(TimelineController), nameof(TimelineController.Skip))]

@@ -15,7 +15,9 @@ namespace CoopDivers.Plugin.Sync;
 /// <summary>
 /// Synchronizes scene transitions, 100% deterministic Blue Hole additive roadmap generation
 /// (via SceneContext.BuildMapLayerData + BuildMapLayerDataByCheat), split-depth union layer
-/// retention, and coordinated Dive entry.
+/// retention, remote depth-layer preloading, and a UNIFIED PARTY TRAVEL READY-CHECK across ALL
+/// locations (Blue Hole Dive, Boat Return, Escape Pods/Mirrors, Sushi Bar, Branch, Farm,
+/// Fish Farm, Sea People Village, Boss Arenas, etc.) with instant [Y] Accept / [N] Decline!
 /// </summary>
 public sealed class SceneSyncController
 {
@@ -28,37 +30,56 @@ public sealed class SceneSyncController
     private bool _applyingRemoteTransition;
     private bool _applyingClientRoadmap;
     private bool _bypassPartyGate;
-    private readonly HashSet<ushort> _diveReadyPeers = new();
-    private readonly HashSet<ushort> _extractReadyPeers = new();
+    private readonly HashSet<int> _hostRequestedAdditiveLayers = new();
+
+    // Unified party travel vote state (covers Dive, Boat Return, Sushi Bar, Farm, Fish Farm, Village, Boss Arena, etc.)
+    private string _pendingTravelKey = string.Empty;
+    private SceneTransitionType _pendingTravelTransition = SceneTransitionType.FadeOutIn;
+    private readonly HashSet<ushort> _pendingTravelPeers = new();
+    private double _pendingTravelExpiresAt;
+    private SceneTransitionPacket? _deferredClientTransition;
     private string _tempGateHint = string.Empty;
     private double _tempGateHintUntil;
 
     public SceneRoadmapLedger Roadmap { get; } = new();
     public string ActiveSceneName => SceneManager.GetActiveScene().name ?? string.Empty;
     public bool IsApplyingRemoteTransition => _applyingRemoteTransition;
+
     public string ActivePartyGateBanner
     {
         get
         {
-            if (Time.unscaledTimeAsDouble < _tempGateHintUntil && !string.IsNullOrEmpty(_tempGateHint))
+            double now = Time.unscaledTimeAsDouble;
+            if (now < _tempGateHintUntil && !string.IsNullOrEmpty(_tempGateHint))
                 return _tempGateHint;
             if (_session == null || !_session.IsConnected || _session.Peers.Count <= 1)
                 return string.Empty;
-            if (_diveReadyPeers.Count > 0)
+            if (!string.IsNullOrEmpty(_pendingTravelKey) && _pendingTravelPeers.Count > 0)
             {
-                int need = CountPeersOnBoat();
-                bool iReady = _diveReadyPeers.Contains(_session.LocalPeerId.Value);
-                return iReady
-                    ? UI.NativeCoopTheme.L($"Ожидание погружения напарника... ({_diveReadyPeers.Count}/{need})", $"Waiting for teammate to dive... ({_diveReadyPeers.Count}/{need})")
-                    : UI.NativeCoopTheme.L($"Напарник готов нырнуть! Нажмите «НЫРНУТЬ» ({_diveReadyPeers.Count}/{need})", $"Teammate ready to dive! Press DIVE ({_diveReadyPeers.Count}/{need})");
-            }
-            if (_extractReadyPeers.Count > 0)
-            {
-                int need = CountAliveDiversInDive();
-                bool iReady = _extractReadyPeers.Contains(_session.LocalPeerId.Value);
-                return iReady
-                    ? UI.NativeCoopTheme.L($"Ожидание возврата напарника на лодку... ({_extractReadyPeers.Count}/{need})", $"Waiting for teammate to return to Boat... ({_extractReadyPeers.Count}/{need})")
-                    : UI.NativeCoopTheme.L($"Напарник возвращается на лодку — всплывайте! ({_extractReadyPeers.Count}/{need})", $"Teammate returning to Boat — surface/extract! ({_extractReadyPeers.Count}/{need})");
+                int need = Math.Max(2, GetRequiredTravelVotes(_pendingTravelKey));
+                bool iReady = _pendingTravelPeers.Contains(_session.LocalPeerId.Value);
+                string loc = FormatLocationName(_pendingTravelKey);
+                if (iReady)
+                {
+                    return UI.NativeCoopTheme.L(
+                        $"Ожидание напарника: {loc} ({_pendingTravelPeers.Count}/{need})  [N — отмена]",
+                        $"Waiting for teammate: {loc} ({_pendingTravelPeers.Count}/{need})  [N — cancel]");
+                }
+                if (_pendingTravelKey == "DIVE")
+                {
+                    return UI.NativeCoopTheme.L(
+                        $"Напарник готов нырнуть — подойдите к краю лодки и нажмите «НЫРНУТЬ» ({_pendingTravelPeers.Count}/{need})",
+                        $"Teammate ready to dive — go to boat edge and press DIVE ({_pendingTravelPeers.Count}/{need})");
+                }
+                if (_pendingTravelKey == SceneLoader.k_SceneName_LobbyMain && Singleton<InGameManager>.hasInstance)
+                {
+                    return UI.NativeCoopTheme.L(
+                        $"Напарник ждёт возврата на лодку — всплывайте / активируйте капсулу ({_pendingTravelPeers.Count}/{need})",
+                        $"Teammate returning to Boat — surface or activate pod ({_pendingTravelPeers.Count}/{need})");
+                }
+                return UI.NativeCoopTheme.L(
+                    $"Напарник ждёт у перехода: {loc} — подойдите и активируйте ({_pendingTravelPeers.Count}/{need})",
+                    $"Teammate waiting at {loc} — go there and interact ({_pendingTravelPeers.Count}/{need})");
             }
             return string.Empty;
         }
@@ -74,16 +95,33 @@ public sealed class SceneSyncController
     {
         _session = session;
         _lastReportedScene = string.Empty;
-        _diveReadyPeers.Clear();
-        _extractReadyPeers.Clear();
+        _deferredClientTransition = null;
+        ClearTravelVote();
+        _hostRequestedAdditiveLayers.Clear();
         Roadmap.Clear();
     }
 
     public void OnPeerLeft(PeerId peer)
     {
         Roadmap.RemovePeer(peer);
-        _diveReadyPeers.Remove(peer.Value);
-        _extractReadyPeers.Remove(peer.Value);
+        _pendingTravelPeers.Remove(peer.Value);
+        if (_session != null && _session.Role == SessionRole.Host && !string.IsNullOrEmpty(_pendingTravelKey))
+        {
+            if (_session.Peers.Count <= 1 || _pendingTravelPeers.Count >= GetRequiredTravelVotes(_pendingTravelKey))
+            {
+                string key = _pendingTravelKey;
+                var tr = _pendingTravelTransition;
+                ClearTravelVote();
+                ExecuteHostTravel(key, tr);
+            }
+        }
+    }
+
+    private void ClearTravelVote()
+    {
+        _pendingTravelKey = string.Empty;
+        _pendingTravelPeers.Clear();
+        _pendingTravelExpiresAt = 0;
     }
 
     private void ShowTempGateHint(string msg, double seconds = 3.5)
@@ -92,14 +130,12 @@ public sealed class SceneSyncController
         _tempGateHintUntil = Time.unscaledTimeAsDouble + seconds;
     }
 
-    private int CountPeersOnBoat()
+    private int GetRequiredTravelVotes(string targetKey)
     {
-        if (_session == null) return 1;
-        int n = 0;
-        foreach (var p in _session.Peers.Values)
-            if (string.IsNullOrEmpty(p.CurrentScene) || p.CurrentScene.StartsWith("DR_Lobby", StringComparison.OrdinalIgnoreCase))
-                n++;
-        return Math.Max(1, n);
+        if (_session == null || !_session.IsConnected) return 1;
+        if (targetKey == "DR_Lobby" && Singleton<InGameManager>.hasInstance)
+            return CountAliveDiversInDive();
+        return Math.Max(1, _session.Peers.Count);
     }
 
     private int CountAliveDiversInDive()
@@ -125,8 +161,7 @@ public sealed class SceneSyncController
         if (!string.IsNullOrEmpty(current) && current != _lastReportedScene)
         {
             _lastReportedScene = current;
-            _diveReadyPeers.Clear();
-            _extractReadyPeers.Clear();
+            ClearTravelVote();
             _hostRequestedAdditiveLayers.Clear();
             // Clear stale fish/world/dialogue vote caches from the previous scene/dive!
             FishSyncController.Instance?.ResetScene();
@@ -135,6 +170,7 @@ public sealed class SceneSyncController
             if (_session.Role == SessionRole.Host)
             {
                 _session.SetPeerScene(PeerId.Host, current);
+                _session.BroadcastLobbyState();
                 TryBroadcastCurrentBlueHoleRoadmap();
             }
             else if (_session.Role == SessionRole.Client)
@@ -147,6 +183,38 @@ public sealed class SceneSyncController
             }
         }
 
+        // Apply deferred Client scene transition as soon as previous SceneLoader fade finishes (prevents dropped transitions!)
+        if (_deferredClientTransition != null && _session.Role == SessionRole.Client)
+        {
+            var loader = Singleton<GlobalSceneLoader>.hasInstance
+                ? Singleton<GlobalSceneLoader>.Instance.sceneLoader
+                : UnityEngine.Object.FindFirstObjectByType<SceneLoader>();
+            if (loader != null && !loader.IsChangingScene)
+            {
+                var queued = _deferredClientTransition;
+                _deferredClientTransition = null;
+                ApplyClientSceneTransition(queued);
+            }
+        }
+
+        // Handle active party travel ready-check timeout and [N] cancel (both players must physically perform the same interaction!)
+        if (!string.IsNullOrEmpty(_pendingTravelKey))
+        {
+            if (now >= _pendingTravelExpiresAt)
+            {
+                string expiredLoc = FormatLocationName(_pendingTravelKey);
+                ClearTravelVote();
+                ShowTempGateHint(UI.NativeCoopTheme.L($"Ожидание перехода ({expiredLoc}) истекло.", $"Travel wait ({expiredLoc}) timed out."));
+            }
+            else if (!Bootstrap.SilentBackgroundMode.IsActive && !(Bootstrap.CoopRuntimeBehaviour.Instance?.IsLobbyModalOpen ?? false))
+            {
+                if (Input.GetKeyDown(KeyCode.N))
+                {
+                    CancelPendingTravel(localInitiated: true);
+                }
+            }
+        }
+
         if (now - _lastLayerReportTime >= 0.5)
         {
             _lastLayerReportTime = now;
@@ -156,7 +224,24 @@ public sealed class SceneSyncController
         }
     }
 
-    private readonly HashSet<int> _hostRequestedAdditiveLayers = new();
+    private void CancelPendingTravel(bool localInitiated)
+    {
+        if (string.IsNullOrEmpty(_pendingTravelKey) || _session == null) return;
+        string key = _pendingTravelKey;
+        string loc = FormatLocationName(key);
+        ClearTravelVote();
+
+        if (localInitiated)
+        {
+            ushort myId = _session.LocalPeerId.Value;
+            var pkt = new StoryEventPacket { Kind = 6, BundleId = $"{key}|{myId}" };
+            if (_session.Role == SessionRole.Host)
+                _session.BroadcastAll(pkt, DeliveryChannel.ReliableOrdered);
+            else
+                _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
+        }
+        ShowTempGateHint(UI.NativeCoopTheme.L($"Переход ({loc}) отменён.", $"Travel to {loc} declined."));
+    }
 
     private void EnsureHostLoadsRemoteDepthLayers()
     {
@@ -289,6 +374,41 @@ public sealed class SceneSyncController
         }
     }
 
+    /// <summary>
+    /// Unified gate for ALL manual location transitions via SceneLoader.ChangeSceneAsync
+    /// (Sushi Bar, Branch, Farm, Fish Farm, Sea People Village, Boat, Dredge, etc.).
+    /// </summary>
+    public bool AllowOrSyncChangeScene(string sceneName, SceneTransitionType transitionType)
+    {
+        if (_applyingRemoteTransition || _session == null || !_session.IsConnected)
+            return true;
+        if (string.IsNullOrEmpty(sceneName) || sceneName == SceneLoader.k_SceneName_EmptyScene)
+            return true;
+
+        // Title -> Campaign entry, LobbyEntry, Title return, E2E silent runs, or already-approved party travel bypass the gate!
+        bool isSystemOrTitle = ActiveSceneName.IndexOf("Title", StringComparison.OrdinalIgnoreCase) >= 0
+            || sceneName == "DR_Lobby_Entry"
+            || sceneName == "DR_Title"
+            || sceneName == ActiveSceneName;
+        bool isScriptedScenarioMove = Singleton<ScenarioManager>.hasInstance && Singleton<ScenarioManager>.Instance.IsPlaying;
+
+        if (_bypassPartyGate || Bootstrap.SilentBackgroundMode.IsActive || _session.Peers.Count <= 1 || isSystemOrTitle || isScriptedScenarioMove)
+        {
+            if (_session.Role == SessionRole.Host)
+                OnHostInitiatedSceneChange(sceneName, transitionType);
+            return true;
+        }
+
+        // Manual location switch in multiplayer -> require unanimous party confirmation!
+        if (RequestOrConfirmTravel(sceneName, transitionType))
+        {
+            if (_session.Role == SessionRole.Host)
+                OnHostInitiatedSceneChange(sceneName, transitionType);
+            return true;
+        }
+        return false;
+    }
+
     public void OnHostInitiatedSceneChange(string sceneName, SceneTransitionType transitionType)
     {
         if (_session == null || _session.Role != SessionRole.Host || !_session.IsConnected || _applyingRemoteTransition)
@@ -297,7 +417,6 @@ public sealed class SceneSyncController
             return;
 
         // Never broadcast a scene transition to Clients if Host's SceneLoader is still busy transitioning
-        // and will silently drop the call (`if (... && !IsChangingScene)` in SceneLoader)!
         var activeLoader = Singleton<GlobalSceneLoader>.hasInstance ? Singleton<GlobalSceneLoader>.Instance.sceneLoader : null;
         if (activeLoader != null && activeLoader.IsChangingScene)
             return;
@@ -370,7 +489,6 @@ public sealed class SceneSyncController
                 break;
 
             case SceneTransitionPacket tr when _session.Role == SessionRole.Host && tr.SceneName.StartsWith("BOSS:", StringComparison.Ordinal):
-                // A Client entered a Boss Room -> pull Host & all other divers into that Boss Arena together!
                 if (int.TryParse(tr.SceneName.Substring(5), out int bossInt))
                 {
                     _session.BroadcastExcept(from, tr, DeliveryChannel.ReliableOrdered);
@@ -385,10 +503,17 @@ public sealed class SceneSyncController
         if (_applyingRemoteTransition || _session == null || !_session.IsConnected)
             return true;
 
+        string targetKey = $"BOSS:{(int)bossType}";
+        if (!_bypassPartyGate && !Bootstrap.SilentBackgroundMode.IsActive && _session.Peers.Count > 1)
+        {
+            if (!RequestOrConfirmTravel(targetKey, transitionType))
+                return false;
+        }
+
         var pkt = new SceneTransitionPacket
         {
             SceneEpoch = _session.Role == SessionRole.Host ? _session.AdvanceSceneEpoch() : _session.SceneEpoch,
-            SceneName = $"BOSS:{(int)bossType}",
+            SceneName = targetKey,
             TransitionType = (int)transitionType,
             RandomSeed = (int)(_session.SessionId ^ (uint)bossType)
         };
@@ -401,9 +526,7 @@ public sealed class SceneSyncController
             return true;
         }
 
-        // Client entered Boss Room -> ask Host to pull the whole party in!
         _session.SendTo(PeerId.Host, pkt, DeliveryChannel.ReliableOrdered);
-        _log.LogInfo($"[SceneSync] Client requesting party pull-in to Boss Arena: {bossType}");
         return true;
     }
 
@@ -431,32 +554,7 @@ public sealed class SceneSyncController
             || _session == null || !_session.IsConnected || _session.Peers.Count <= 1)
             return true;
 
-        if (StorySyncController.Instance != null && StorySyncController.Instance.IsAnyDialogueOrScenarioActive())
-        {
-            ShowTempGateHint(UI.NativeCoopTheme.L("Дождитесь окончания диалога!", "Finish dialogue before diving!"));
-            return false;
-        }
-
-        int required = CountPeersOnBoat();
-        if (required <= 1) return true;
-
-        ushort myId = _session.LocalPeerId.Value;
-        _diveReadyPeers.Add(myId);
-
-        if (_session.Role == SessionRole.Host)
-        {
-            if (_diveReadyPeers.Count >= required)
-            {
-                _diveReadyPeers.Clear();
-                return true;
-            }
-            _session.BroadcastAll(new StoryEventPacket { Kind = 5, BundleId = $"DIVE:{myId}" }, DeliveryChannel.ReliableOrdered);
-            return false;
-        }
-
-        // Client confirms ready to dive -> Host launches both together once everyone is ready!
-        _session.SendTo(PeerId.Host, new StoryEventPacket { Kind = 5, BundleId = $"DIVE:{myId}" }, DeliveryChannel.ReliableOrdered);
-        return false;
+        return RequestOrConfirmTravel("DIVE", SceneTransitionType.IngameMove);
     }
 
     public bool AllowOrSyncReturnToLobby(bool isPlayerDead)
@@ -469,89 +567,208 @@ public sealed class SceneSyncController
             return true;
         }
 
+        if (isPlayerDead && CountAliveDiversInDive() <= 1 && _session.Role == SessionRole.Host)
+        {
+            ClearTravelVote();
+            OnHostInitiatedSceneChange(SceneLoader.k_SceneName_LobbyMain, SceneTransitionType.FadeOutIn);
+            return true;
+        }
+
+        if (RequestOrConfirmTravel(SceneLoader.k_SceneName_LobbyMain, SceneTransitionType.FadeOutIn))
+        {
+            if (_session.Role == SessionRole.Host)
+                OnHostInitiatedSceneChange(SceneLoader.k_SceneName_LobbyMain, SceneTransitionType.FadeOutIn);
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Core unanimous party ready-check for EVERY location change (Dive, Boat, Sushi Bar, Farm, Village, Boss Arena).
+    /// Returns true ONLY on Host when all required peers have confirmed; otherwise opens/updates the vote banner.
+    /// </summary>
+    private bool RequestOrConfirmTravel(string targetKey, SceneTransitionType transitionType)
+    {
+        if (_session == null || !_session.IsConnected || _session.Peers.Count <= 1)
+            return true;
+
         if (StorySyncController.Instance != null && StorySyncController.Instance.IsAnyDialogueOrScenarioActive())
         {
-            ShowTempGateHint(UI.NativeCoopTheme.L("Нельзя вернуться на лодку во время диалога!", "Cannot return to Boat during dialogue!"));
+            ShowTempGateHint(UI.NativeCoopTheme.L("Дождитесь окончания диалога!", "Finish dialogue before travelling!"));
             return false;
         }
 
-        int required = CountAliveDiversInDive();
-        ushort myId = _session.LocalPeerId.Value;
-        _extractReadyPeers.Add(myId);
+        // If switching to a different travel target, reset the old vote cleanly
+        if (!string.Equals(_pendingTravelKey, targetKey, StringComparison.Ordinal))
+        {
+            _pendingTravelKey = targetKey;
+            _pendingTravelTransition = transitionType;
+            _pendingTravelPeers.Clear();
+        }
+        _pendingTravelExpiresAt = Time.unscaledTimeAsDouble + 25.0;
 
+        ushort myId = _session.LocalPeerId.Value;
+        _pendingTravelPeers.Add(myId);
+
+        int required = GetRequiredTravelVotes(targetKey);
         if (_session.Role == SessionRole.Host)
         {
-            if (_extractReadyPeers.Count >= required || isPlayerDead && required <= 1)
+            if (_pendingTravelPeers.Count >= required)
             {
-                _extractReadyPeers.Clear();
-                OnHostInitiatedSceneChange(SceneLoader.k_SceneName_LobbyMain, SceneTransitionType.FadeOutIn);
+                ClearTravelVote();
                 return true;
             }
-            _session.BroadcastAll(new StoryEventPacket { Kind = 6, BundleId = $"EXIT:{myId}" }, DeliveryChannel.ReliableOrdered);
+            _session.BroadcastAll(new StoryEventPacket
+            {
+                Kind = 5,
+                BundleId = $"{targetKey}|{myId}|{(int)transitionType}"
+            }, DeliveryChannel.ReliableOrdered);
             return false;
         }
 
-        // Client NEVER returns to Boat alone while Host is still diving or in dialogue!
-        _session.SendTo(PeerId.Host, new StoryEventPacket { Kind = 6, BundleId = $"EXIT:{myId}" }, DeliveryChannel.ReliableOrdered);
+        // Client votes/requests -> Host executes for the entire party once everyone agrees!
+        _session.SendTo(PeerId.Host, new StoryEventPacket
+        {
+            Kind = 5,
+            BundleId = $"{targetKey}|{myId}|{(int)transitionType}"
+        }, DeliveryChannel.ReliableOrdered);
         return false;
     }
 
     public void HandlePartyGateEvent(PeerId from, StoryEventPacket ev)
     {
-        if (_session == null) return;
-        ushort actor = from.Value;
-        int colon = ev.BundleId.IndexOf(':');
-        if (colon >= 0 && ushort.TryParse(ev.BundleId.Substring(colon + 1), out var parsed))
-            actor = parsed;
+        if (_session == null || string.IsNullOrEmpty(ev.BundleId)) return;
 
-        if (ev.Kind == 5) // Dive Ready
+        var parts = ev.BundleId.Split('|');
+        string targetKey = parts[0];
+        ushort actor = from.Value;
+        if (parts.Length >= 2 && ushort.TryParse(parts[1], out var parsedActor))
+            actor = parsedActor;
+        var transition = SceneTransitionType.FadeOutIn;
+        if (parts.Length >= 3 && int.TryParse(parts[2], out var parsedTr))
+            transition = (SceneTransitionType)parsedTr;
+
+        if (ev.Kind == 6) // Cancel / Decline
         {
-            _diveReadyPeers.Add(actor);
+            if (_session.Role == SessionRole.Host)
+                _session.BroadcastExcept(from, ev, DeliveryChannel.ReliableOrdered);
+            if (string.IsNullOrEmpty(_pendingTravelKey) || _pendingTravelKey == targetKey)
+                CancelPendingTravel(localInitiated: false);
+            return;
+        }
+
+        if (ev.Kind == 5) // Travel Ready / Accept
+        {
+            if (StorySyncController.Instance != null && StorySyncController.Instance.IsAnyDialogueOrScenarioActive())
+            {
+                if (_session.Role == SessionRole.Host)
+                    _session.SendTo(from, new StoryEventPacket { Kind = 6, BundleId = $"{targetKey}|{PeerId.Host.Value}" }, DeliveryChannel.ReliableOrdered);
+                return;
+            }
+
+            if (!string.Equals(_pendingTravelKey, targetKey, StringComparison.Ordinal))
+            {
+                _pendingTravelKey = targetKey;
+                _pendingTravelTransition = transition;
+                _pendingTravelPeers.Clear();
+            }
+            _pendingTravelPeers.Add(actor);
+            _pendingTravelExpiresAt = Time.unscaledTimeAsDouble + 25.0;
+
             if (_session.Role == SessionRole.Host)
             {
-                if (_diveReadyPeers.Count >= CountPeersOnBoat())
+                int required = GetRequiredTravelVotes(targetKey);
+                if (_pendingTravelPeers.Count >= required)
                 {
-                    _diveReadyPeers.Clear();
-                    var panel = UnityEngine.Object.FindFirstObjectByType<LobbyStartGamePanelUI>();
-                    if (panel != null)
-                    {
-                        _bypassPartyGate = true;
-                        try { HarmonyLib.Traverse.Create(panel).Method("StartGame").GetValue(); }
-                        finally { _bypassPartyGate = false; }
-                    }
+                    ClearTravelVote();
+                    ExecuteHostTravel(targetKey, transition);
                     return;
                 }
                 _session.BroadcastExcept(from, ev, DeliveryChannel.ReliableOrdered);
             }
         }
-        else if (ev.Kind == 6) // Return-to-Boat Ready
+    }
+
+    private void ExecuteHostTravel(string targetKey, SceneTransitionType transitionType)
+    {
+        if (_session == null || _session.Role != SessionRole.Host) return;
+        _bypassPartyGate = true;
+        try
         {
-            _extractReadyPeers.Add(actor);
-            if (_session.Role == SessionRole.Host)
+            var loader = Singleton<GlobalSceneLoader>.hasInstance
+                ? Singleton<GlobalSceneLoader>.Instance.sceneLoader
+                : UnityEngine.Object.FindFirstObjectByType<SceneLoader>();
+
+            if (targetKey == "DIVE")
             {
-                if (StorySyncController.Instance != null && StorySyncController.Instance.IsAnyDialogueOrScenarioActive())
+                var panel = UnityEngine.Object.FindFirstObjectByType<LobbyStartGamePanelUI>();
+                if (panel != null)
                 {
-                    _extractReadyPeers.Remove(actor);
+                    Traverse.Create(panel).Method("StartGame").GetValue();
                     return;
                 }
-                if (_extractReadyPeers.Count >= CountAliveDiversInDive())
-                {
-                    _extractReadyPeers.Clear();
-                    if (Singleton<InGameManager>.hasInstance)
-                    {
-                        _bypassPartyGate = true;
-                        try
-                        {
-                            OnHostInitiatedSceneChange(SceneLoader.k_SceneName_LobbyMain, SceneTransitionType.FadeOutIn);
-                            Singleton<InGameManager>.Instance.GoToLobby();
-                        }
-                        finally { _bypassPartyGate = false; }
-                    }
-                    return;
-                }
-                _session.BroadcastExcept(from, ev, DeliveryChannel.ReliableOrdered);
+            }
+            else if (targetKey == SceneLoader.k_SceneName_LobbyMain && Singleton<InGameManager>.hasInstance)
+            {
+                OnHostInitiatedSceneChange(SceneLoader.k_SceneName_LobbyMain, transitionType);
+                Singleton<InGameManager>.Instance.GoToLobby();
+                return;
+            }
+            else if (targetKey.StartsWith("BOSS:", StringComparison.Ordinal) && int.TryParse(targetKey.Substring(5), out int bossId) && loader != null)
+            {
+                loader.GoToBossScene((EnumBossFishType)bossId, transitionType);
+                return;
+            }
+
+            if (loader == null) return;
+            switch (targetKey)
+            {
+                case "DR_SushiBar":
+                    loader.GoToSushiBar(transitionType);
+                    break;
+                case "DR_SushiBar_Branch":
+                    loader.GoToSushiBarBranch(transitionType);
+                    break;
+                case "DR_Farm":
+                    loader.GoToFarm(transitionType);
+                    break;
+                case "DR_FishFarm":
+                    loader.GoToFishFarm(transitionType);
+                    break;
+                case "DR_Dredge":
+                    loader.GoToDredge(transitionType);
+                    break;
+                default:
+                    loader.ChangeSceneAsync(targetKey, transitionType);
+                    break;
             }
         }
+        catch (Exception ex)
+        {
+            _log.LogWarning($"[SceneSync] ExecuteHostTravel('{targetKey}') failed: {ex.Message}");
+        }
+        finally
+        {
+            _bypassPartyGate = false;
+        }
+    }
+
+    private static string FormatLocationName(string key)
+    {
+        if (string.IsNullOrEmpty(key)) return "";
+        if (key == "DIVE") return UI.NativeCoopTheme.L("Синяя бездна", "Blue Hole");
+        if (key.StartsWith("BOSS:", StringComparison.Ordinal)) return UI.NativeCoopTheme.L("Арена босса", "Boss Arena");
+        return key switch
+        {
+            "DR_Lobby" or "DR_Lobby_Entry" => UI.NativeCoopTheme.L("Лодка", "Boat"),
+            "DR_SushiBar" => UI.NativeCoopTheme.L("Суши-бар", "Sushi Bar"),
+            "DR_SushiBar_Branch" => UI.NativeCoopTheme.L("Филиал", "Branch"),
+            "DR_Farm" => UI.NativeCoopTheme.L("Ферма", "Farm"),
+            "DR_FishFarm" => UI.NativeCoopTheme.L("Рыбная ферма", "Fish Farm"),
+            "DR_Village" => UI.NativeCoopTheme.L("Деревня морского народа", "Sea People Village"),
+            "DR_Dredge" => "Dredge",
+            _ => key.Replace("DR_", "")
+        };
     }
 
     private void ApplyClientSceneTransition(SceneTransitionPacket tr)
@@ -569,13 +786,17 @@ public sealed class SceneSyncController
                 ? Singleton<GlobalSceneLoader>.Instance.sceneLoader
                 : UnityEngine.Object.FindFirstObjectByType<SceneLoader>();
             if (loader == null) return;
+            if (loader.IsChangingScene)
+            {
+                _deferredClientTransition = tr;
+                _log.LogInfo($"[SceneSync] Client SceneLoader busy — queued transition to {tr.SceneName}");
+                return;
+            }
             _applyingRemoteTransition = true;
-            // Auto-close Co-op lobby window so Client enters gameplay/cutscenes cleanly!
+            ClearTravelVote();
             Bootstrap.CoopRuntimeBehaviour.Instance?.CloseLobbyModal();
             UnityEngine.Random.InitState(tr.RandomSeed);
 
-            // Ensure SOSingletonFacade (autoTalker, dialogueDictionary, etc.) & managers are initialized
-            // whenever Client leaves Title or enters LobbyEntry, preventing CostumeManager NRE & missing dialogues!
             bool comingFromTitle = ActiveSceneName.IndexOf("Title", StringComparison.OrdinalIgnoreCase) >= 0;
             if (comingFromTitle || tr.SceneName == "DR_Lobby_Entry")
             {
@@ -613,6 +834,22 @@ public sealed class SceneSyncController
                 SingletonNoMono<SceneContext>.Instance.PreviousSceneType = SceneType.none;
                 SingletonNoMono<SceneContext>.Instance.SceneType = SceneType.zone_sushi;
                 loader.ChangeSceneAsync(tr.SceneName, (SceneTransitionType)tr.TransitionType, throughEmptyScene: true);
+            }
+            else if (tr.SceneName == SceneLoader.k_SceneName_SushiBar)
+            {
+                loader.GoToSushiBar((SceneTransitionType)tr.TransitionType);
+            }
+            else if (tr.SceneName == SceneLoader.k_SceneName_SushiBar_Branch)
+            {
+                loader.GoToSushiBarBranch((SceneTransitionType)tr.TransitionType);
+            }
+            else if (tr.SceneName == SceneLoader.k_SceneName_Farm)
+            {
+                loader.GoToFarm((SceneTransitionType)tr.TransitionType);
+            }
+            else if (tr.SceneName == SceneLoader.k_SceneName_FishFarm)
+            {
+                loader.GoToFishFarm((SceneTransitionType)tr.TransitionType);
             }
             else
             {
@@ -662,8 +899,8 @@ internal static class SceneContextBuildMapPatch
 [HarmonyPatch(typeof(SceneLoader), nameof(SceneLoader.ChangeSceneAsync))]
 internal static class SceneLoaderChangeScenePatch
 {
-    private static void Prefix(string sceneName, SceneTransitionType sceneTranstionType) =>
-        SceneSyncController.Instance?.OnHostInitiatedSceneChange(sceneName, sceneTranstionType);
+    private static bool Prefix(string sceneName, SceneTransitionType sceneTranstionType) =>
+        SceneSyncController.Instance?.AllowOrSyncChangeScene(sceneName, sceneTranstionType) ?? true;
 }
 
 [HarmonyPatch(typeof(SceneLoader), nameof(SceneLoader.GoToLevelScene), new[] { typeof(string), typeof(SceneTransitionType) })]

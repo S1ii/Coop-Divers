@@ -140,6 +140,8 @@ public sealed class CoopRuntimeBehaviour : MonoBehaviour
         if (_ui != null) _ui.IsVisible = false;
     }
 
+    public bool IsLobbyModalOpen => _ui != null && _ui.IsVisible;
+
     public bool IsOnTitleScene()
     {
         var sc = SceneManager.GetActiveScene().name ?? string.Empty;

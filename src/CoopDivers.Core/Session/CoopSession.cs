@@ -31,7 +31,7 @@ public sealed class LobbySettings
 {
     public byte MaxPlayers { get; set; } = ProtocolConstants.DefaultMaxPlayers;
     public float BossHpScalePerExtraPlayer { get; set; } = 0.5f;
-    public bool AllowSplitHubs { get; set; } = true;
+    public bool AllowSplitHubs { get; set; } = false;
 }
 
 public sealed class CoopSession : IDisposable
