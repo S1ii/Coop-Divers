@@ -129,17 +129,9 @@ public sealed class StorySyncController
             ClearVotes();
         _wasDialoguePlaying = playing;
 
-        // Clear stale choice votes if the choice panel closed on its own
-        if (_activeChoicePanel != null && !_activeChoicePanel.gameObject.activeInHierarchy)
-        {
-            _activeChoicePanel = null;
-            _choiceOriginalClicks.Clear();
-            if (_dialogueChoiceVotes.Count > 0)
-            {
-                _dialogueChoiceVotes.Clear();
-                RecomputeVoteBanner();
-            }
-        }
+        // NOTE: Do NOT clear _choiceOriginalClicks when !_activeChoicePanel.activeInHierarchy!
+        // DialogueManager.StartVisualNovel calls SetDialogueEntryList BEFORE the choice panel becomes visible
+        // (it activates only on the last dialogue line), so clearing on !activeInHierarchy would wipe the callbacks!
 
         ProcessPendingRemoteScenarios(now);
         ProcessPendingRemoteSceneTimelines(now);
@@ -393,6 +385,8 @@ public sealed class StorySyncController
         _activeChoicePanel = panel;
         _choiceOriginalClicks.Clear();
         _dialogueChoiceVotes.Clear();
+        _dialogueAdvanceVotes.Clear();
+        _dialogueSkipVotes.Clear();
         RecomputeVoteBanner();
 
         int count = Math.Min(buttonInfo.checkChoiceList.Count, panel.chocieButtonPanel.Count);
@@ -615,9 +609,19 @@ public sealed class StorySyncController
         _activeChoicePanel = null;
         _choiceOriginalClicks.Clear();
 
-        if (orig == null) return;
         _applyingRemote = true;
-        try { orig.Invoke(); }
+        try
+        {
+            if (orig != null)
+            {
+                orig.Invoke();
+            }
+            else if (Singleton<DialogueManager>.hasInstance)
+            {
+                // Guaranteed fallback so a choice panel can NEVER stall even if callbacks were rebuilt!
+                Traverse.Create(Singleton<DialogueManager>.Instance).Method("ScenarioFinish", choiceIndex).GetValue();
+            }
+        }
         catch (Exception ex) { _log.LogWarning($"[StorySync] Choice execute failed: {ex.Message}"); }
         finally { _applyingRemote = false; }
     }
