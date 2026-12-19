@@ -20,7 +20,8 @@ $e2eCfgPath = Join-Path $GameDir "BepInEx\config\CoopDivers.e2e.cfg"
 
 # Inline Win32 helper to immediately park any DaveTheDiver window off-screen (-32000,-32000) & out of taskbar
 # without SW_HIDE (so Unity 6 DX11 Update() continues ticking at full speed while 100% invisible & silent).
-Add-Type -TypeDefinition @"
+$env:LIB = ""
+Add-Type -IgnoreWarnings -TypeDefinition @"
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -56,9 +57,10 @@ public static class SilentWindowHider
         foreach (var p in Process.GetProcessesByName(procName))
         {
             uint targetPid = (uint)p.Id;
-            EnumWindows((hwnd, _) =>
+            EnumWindows((hwnd, lParam) =>
             {
-                GetWindowThreadProcessId(hwnd, out uint pid);
+                uint pid;
+                GetWindowThreadProcessId(hwnd, out pid);
                 if (pid == targetPid)
                 {
                     long style = GetWindowLongPtr(hwnd, GWL_EXSTYLE).ToInt64();

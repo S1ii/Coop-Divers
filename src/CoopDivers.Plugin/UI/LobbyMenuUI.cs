@@ -111,6 +111,10 @@ public sealed class LobbyMenuUI
     private GameObject _downedBannerRoot = null!;
     private TextMeshProUGUI _downedBannerText = null!;
 
+    // Co-op Lockstep Vote & Party Gate Banner (dialogues, choices, dive ready, boat extract)
+    private GameObject _voteBannerRoot = null!;
+    private TextMeshProUGUI _voteBannerText = null!;
+
     // Off-screen Teammate Arrows pool
     private readonly List<OffscreenArrowWidget> _arrowPool = new();
 
@@ -226,12 +230,14 @@ public sealed class LobbyMenuUI
         BuildPartyHud(_canvasRoot.transform);
         BuildChatToast(_canvasRoot.transform);
         BuildDownedBanner(_canvasRoot.transform);
+        BuildVoteBanner(_canvasRoot.transform);
         BuildModalWindow(_canvasRoot.transform);
 
         _modalRoot.SetActive(_isVisible);
         _partyHudRoot.SetActive(false);
         _chatToastRoot.SetActive(false);
         _downedBannerRoot.SetActive(false);
+        _voteBannerRoot.SetActive(false);
     }
 
     private void TryInjectNativeTitleButton()
@@ -465,6 +471,21 @@ public sealed class LobbyMenuUI
 
         _downedBannerText = NativeCoopTheme.CreateText(bg.transform, "Text", "", 22f, NativeCoopTheme.TextDanger, TextAlignmentOptions.Center, FontStyles.Bold);
         NativeCoopTheme.StretchFill(_downedBannerText.rectTransform, 16, 16, 8, 8);
+    }
+
+    private void BuildVoteBanner(Transform parent)
+    {
+        var bg = NativeCoopTheme.CreateSlicedImage(parent, "CoopVoteBanner", NativeCoopTheme.OceanPanelSprite);
+        _voteBannerRoot = bg.gameObject;
+        var rt = bg.rectTransform;
+        rt.anchorMin = new Vector2(0.5f, 1f);
+        rt.anchorMax = new Vector2(0.5f, 1f);
+        rt.pivot = new Vector2(0.5f, 1f);
+        rt.sizeDelta = new Vector2(760f, 52f);
+        rt.anchoredPosition = new Vector2(0f, -22f);
+
+        _voteBannerText = NativeCoopTheme.CreateText(bg.transform, "Text", "", 20f, NativeCoopTheme.TextGold, TextAlignmentOptions.Center, FontStyles.Bold);
+        NativeCoopTheme.StretchFill(_voteBannerText.rectTransform, 18, 18, 6, 6);
     }
 
     // ===== CENTERED NATIVE DAVE THE DIVER CO-OP MODAL =====
@@ -1047,6 +1068,15 @@ public sealed class LobbyMenuUI
                 $"КИСЛОРОД НА ИСХОДЕ!\n<color=#F1F8FE>Напарник может подплыть и оживить вас ({_runtime.DiverSync.LocalDownedTimeRemaining:F0}с)</color>",
                 $"OUT OF OXYGEN — DOWNED!\n<color=#F1F8FE>Teammate can swim close to revive you ({_runtime.DiverSync.LocalDownedTimeRemaining:F0}s)</color>");
         }
+
+        // Co-op Lockstep Vote & Party Gate Banner (dialogue votes / dive ready / boat return)
+        string voteBanner = !string.IsNullOrEmpty(_runtime.StorySync.ActiveVoteBanner)
+            ? _runtime.StorySync.ActiveVoteBanner
+            : _runtime.SceneSync.ActivePartyGateBanner;
+        bool showVoteBanner = showHud && !downed && !_isVisible && !string.IsNullOrEmpty(voteBanner);
+        _voteBannerRoot.SetActive(showVoteBanner);
+        if (showVoteBanner)
+            _voteBannerText.text = voteBanner;
     }
 
     private void UpdateOffscreenArrows()

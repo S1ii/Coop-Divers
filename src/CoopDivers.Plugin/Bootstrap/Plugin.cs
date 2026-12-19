@@ -59,7 +59,8 @@ public sealed class Plugin : BaseUnityPlugin
             typeof(FishDamageSyncPatch),
             typeof(FishSetDeadForceSyncPatch),
             typeof(FishCapturedSyncPatch),
-            typeof(FishDisappearSyncPatch));
+            typeof(FishDisappearSyncPatch),
+            typeof(AutoActivatorMultiplayerRangePatch));
         _patchRegistry.ApplyModule("Boss.Classic",
             typeof(ClassicBossDamagePatch),
             typeof(ClassicBossDiePatch),

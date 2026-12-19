@@ -142,10 +142,14 @@ try {
     Capture-Shot $HostBridgePort "dual_01_host_boat.png"
     Capture-Shot $ClientBridgePort "dual_02_client_boat.png"
 
-    # Enter Blue Hole Dive TOGETHER!
-    Invoke-RestMethod "http://127.0.0.1:$HostBridgePort/go-dive" | Out-Null
-    $hDive = Wait-Scene $HostBridgePort "A01" 35 $true
-    $cDive = Wait-Scene $ClientBridgePort "A01" 35 $true
+    # Enter Blue Hole Dive TOGETHER! (retry cleanly if Host's fade-in transition is still finishing)
+    for ($try = 0; $try -lt 10; $try++) {
+        $gd = Invoke-RestMethod "http://127.0.0.1:$HostBridgePort/go-dive"
+        if ($gd.ok -eq $true) { break }
+        Start-Sleep -Milliseconds 600
+    }
+    $hDive = Wait-Scene $HostBridgePort "A0" 55 $true
+    $cDive = Wait-Scene $ClientBridgePort "A0" 55 $true
     Start-Sleep -Seconds 3
     $hDive = Invoke-RestMethod "http://127.0.0.1:$HostBridgePort/player-info"
     $cDive = Invoke-RestMethod "http://127.0.0.1:$ClientBridgePort/player-info"

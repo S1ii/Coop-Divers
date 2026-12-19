@@ -255,6 +255,28 @@ public sealed class DiverSyncController
         catch { }
     }
 
+    private static bool IsPrivateAimOrUiSprite(Transform srTransform, Transform root)
+    {
+        var cur = srTransform;
+        while (cur != null && cur != root)
+        {
+            var n = cur.name;
+            if (n.IndexOf("AttackRange", StringComparison.OrdinalIgnoreCase) >= 0
+                || n.IndexOf("RangeAttack", StringComparison.OrdinalIgnoreCase) >= 0
+                || n.IndexOf("AimPoint", StringComparison.OrdinalIgnoreCase) >= 0
+                || n.IndexOf("HarpoonAim", StringComparison.OrdinalIgnoreCase) >= 0
+                || n.IndexOf("GunAim", StringComparison.OrdinalIgnoreCase) >= 0
+                || n.IndexOf("AimLine", StringComparison.OrdinalIgnoreCase) >= 0
+                || n.IndexOf("Guide", StringComparison.OrdinalIgnoreCase) >= 0
+                || n.IndexOf("Crosshair", StringComparison.OrdinalIgnoreCase) >= 0
+                || n.IndexOf("Reticle", StringComparison.OrdinalIgnoreCase) >= 0
+                || n.IndexOf("Indicator", StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+            cur = cur.parent;
+        }
+        return false;
+    }
+
     private DiverSpriteLayer[] CaptureSpriteLayers(Transform root)
     {
         var renderers = root.GetComponentsInChildren<SpriteRenderer>(includeInactive: false);
@@ -267,11 +289,8 @@ public sealed class DiverSyncController
             if (layers.Count >= 24) break;
             if (sr == null || !sr.enabled || sr.sprite == null || sr.color.a <= 0.02f) continue;
 
-            // Skip private local aiming reticle/guide helpers so they don't clutter teammates' view
-            var goName = sr.gameObject.name;
-            if (goName.IndexOf("Guide", StringComparison.OrdinalIgnoreCase) >= 0
-                || goName.IndexOf("AimLine", StringComparison.OrdinalIgnoreCase) >= 0
-                || goName.IndexOf("Crosshair", StringComparison.OrdinalIgnoreCase) >= 0)
+            // Skip private local aiming arc/reticle/guide helpers so they never appear on teammates!
+            if (IsPrivateAimOrUiSprite(sr.transform, root))
                 continue;
 
             uint hash = DeterministicId.Hash32(sr.sprite.name);
@@ -279,14 +298,23 @@ public sealed class DiverSyncController
 
             var offset = sr.transform.position - rootPos;
             var lossy = sr.transform.lossyScale;
+
+            // Dave the Diver flips PlayerCharacter horizontally via 180-deg Y rotation (transform.forward.z < 0)!
+            // Preserve the exact net horizontal mirror AND Z aim angle so left-facing arms & harpoon guns match 1:1.
+            bool yFlipped = sr.transform.forward.z < 0f;
+            bool mirroredX = yFlipped ^ (lossy.x < 0f);
+            float zRot = sr.transform.eulerAngles.z;
+            if (!yFlipped && lossy.x < 0f)
+                zRot = -zRot;
+
             layers.Add(new DiverSpriteLayer
             {
                 SpriteHash = hash,
                 OffsetX = offset.x,
                 OffsetY = offset.y,
                 OffsetZ = offset.z,
-                RotationDeg = sr.transform.eulerAngles.z,
-                ScaleX = lossy.x,
+                RotationDeg = zRot,
+                ScaleX = mirroredX ? -Mathf.Abs(lossy.x) : Mathf.Abs(lossy.x),
                 ScaleY = lossy.y,
                 FlipX = sr.flipX,
                 FlipY = sr.flipY,
@@ -853,11 +881,7 @@ public sealed class DiverSyncController
                 av.HarpoonCurrentTip = av.HarpoonOrigin;
             av.HarpoonLine.enabled = true;
             if (av.HarpoonTipRenderer != null)
-            {
-                if (av.HarpoonTipRenderer.sprite == null && _cachedHarpoonTipSprite != null)
-                    av.HarpoonTipRenderer.sprite = _cachedHarpoonTipSprite;
                 av.HarpoonTipRenderer.enabled = true;
-            }
         }
         else
         {
@@ -1080,8 +1104,9 @@ public sealed class DiverSyncController
             sr.sortingOrder = l.SortingOrder;
             sr.color = CoopTint;
             sr.transform.position = rootPos + new Vector3(l.OffsetX, l.OffsetY, l.OffsetZ);
-            sr.transform.rotation = Quaternion.Euler(tiltX, 0f, l.RotationDeg);
-            sr.transform.localScale = new Vector3(l.ScaleX, l.ScaleY, 1f);
+            bool mirroredX = l.ScaleX < 0f;
+            sr.transform.rotation = Quaternion.Euler(tiltX, mirroredX ? 180f : 0f, l.RotationDeg);
+            sr.transform.localScale = new Vector3(Mathf.Abs(l.ScaleX), l.ScaleY, 1f);
         }
     }
 
@@ -1130,11 +1155,12 @@ public sealed class DiverSyncController
         line.sortingOrder = 300;
         line.enabled = false;
 
-        // Real harpoon spearhead sprite at the flying/hooking tip
+        // Always use crisp non-blooming pixel spearhead sprite oriented along +X
         var tipObj = new GameObject("HarpoonTip");
         tipObj.transform.SetParent(go.transform, false);
         var tipSr = tipObj.AddComponent<SpriteRenderer>();
-        tipSr.sprite = _cachedHarpoonTipSprite ?? MakePixelSpearheadSprite();
+        tipSr.sprite = MakePixelSpearheadSprite();
+        tipSr.color = new Color(0.82f, 0.92f, 0.98f, 1f);
         if (template != null) tipSr.sortingLayerID = template.sortingLayerID;
         tipSr.sortingOrder = 304;
         tipSr.enabled = false;
@@ -1332,13 +1358,13 @@ public sealed class DiverSyncController
     {
         var tex = new Texture2D(16, 8, TextureFormat.RGBA32, false) { filterMode = FilterMode.Point };
         var clear = Color.clear;
-        var steel = new Color(0.74f, 0.88f, 0.96f, 1f);
-        var edge = new Color(0.16f, 0.28f, 0.38f, 1f);
+        var steel = new Color(0.58f, 0.74f, 0.84f, 1f);
+        var edge = new Color(0.10f, 0.20f, 0.28f, 1f);
         for (int y = 0; y < 8; y++)
             for (int x = 0; x < 16; x++)
                 tex.SetPixel(x, y, clear);
-        // Compact pixel harpoon tip pointing +X
-        for (int x = 0; x < 15; x++)
+        // Compact dark-outlined pixel harpoon spearhead pointing +X (never blooms into white glow!)
+        for (int x = 0; x < 14; x++)
         {
             tex.SetPixel(x, 3, steel);
             tex.SetPixel(x, 4, steel);
@@ -1348,13 +1374,13 @@ public sealed class DiverSyncController
             tex.SetPixel(x, 2, edge);
             tex.SetPixel(x, 5, edge);
         }
-        tex.SetPixel(10, 1, edge);
-        tex.SetPixel(10, 6, edge);
-        tex.SetPixel(15, 3, edge);
-        tex.SetPixel(15, 4, edge);
+        tex.SetPixel(9, 1, edge); tex.SetPixel(10, 1, edge);
+        tex.SetPixel(9, 6, edge); tex.SetPixel(10, 6, edge);
+        tex.SetPixel(14, 3, edge); tex.SetPixel(14, 4, edge);
+        tex.SetPixel(15, 3, edge); tex.SetPixel(15, 4, edge);
         tex.Apply();
         tex.hideFlags = HideFlags.HideAndDontSave;
-        var sp = Sprite.Create(tex, new Rect(0, 0, 16, 8), new Vector2(0.85f, 0.5f), 28f);
+        var sp = Sprite.Create(tex, new Rect(0, 0, 16, 8), new Vector2(0.85f, 0.5f), 26f);
         sp.hideFlags = HideFlags.HideAndDontSave;
         return sp;
     }
